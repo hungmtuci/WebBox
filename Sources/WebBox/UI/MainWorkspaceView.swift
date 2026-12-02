@@ -23,7 +23,7 @@ private struct SidebarVibrancyBackground: NSViewRepresentable {
 
 @MainActor
 @Observable
-private final class WorkspaceLayoutModel {
+final class WorkspaceLayoutModel {
     static let shared = WorkspaceLayoutModel()
     var expandedSidebarWidth: CGFloat = 236
     @ObservationIgnored var sidebarDragStartWidth: CGFloat? = nil
@@ -31,6 +31,7 @@ private final class WorkspaceLayoutModel {
     @ObservationIgnored var inAppDragStartWidth: CGFloat? = nil
     var secondarySplitFraction: CGFloat = 0.5
     @ObservationIgnored var secondaryDragStartFraction: CGFloat? = nil
+    var isMainWindowVisible: Bool = true
 }
 
 struct MainWorkspaceView: View {
@@ -257,9 +258,10 @@ struct MainWorkspaceView: View {
 
 private struct ExpandedSidebarColumnView: View {
     @ObservedObject var store = WorkspaceStore.shared
+    private let layout = WorkspaceLayoutModel.shared
 
     private var isExpandedSidebarVisible: Bool {
-        store.preferences.isSidebarVisible && !store.preferences.isSidebarCompact
+        store.preferences.isSidebarVisible && !store.preferences.isSidebarCompact && layout.isMainWindowVisible
     }
 
     var body: some View {
@@ -386,9 +388,10 @@ private struct ExpandedSidebarColumnView: View {
 
 private struct CompactIconRailView: View {
     @ObservedObject var store = WorkspaceStore.shared
+    private let layout = WorkspaceLayoutModel.shared
 
     private var isCompactSidebarVisible: Bool {
-        store.preferences.isSidebarVisible && store.preferences.isSidebarCompact
+        store.preferences.isSidebarVisible && store.preferences.isSidebarCompact && layout.isMainWindowVisible
     }
 
     var body: some View {

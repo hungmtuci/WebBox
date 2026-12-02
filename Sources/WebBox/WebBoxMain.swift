@@ -61,8 +61,31 @@ final class WebBoxAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         false
     }
 
+    func applicationDidHide(_ notification: Notification) {
+        WorkspaceLayoutModel.shared.isMainWindowVisible = false
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        WorkspaceLayoutModel.shared.isMainWindowVisible = !(mainWindow?.isMiniaturized ?? false)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        WorkspaceLayoutModel.shared.isMainWindowVisible = false
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        WorkspaceLayoutModel.shared.isMainWindowVisible = !NSApp.isHidden
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === mainWindow {
+            WorkspaceLayoutModel.shared.isMainWindowVisible = false
+        }
+    }
+
     func openOrFocusMainWindow() {
         if let window = mainWindow {
+            WorkspaceLayoutModel.shared.isMainWindowVisible = true
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
