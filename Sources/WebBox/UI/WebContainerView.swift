@@ -31,6 +31,13 @@ final class WebHostWrapperNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, let active = currentWebView, !active.isHidden else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        return active.hitTest(local)
+    }
+
     func attach(webView: WebBoxWKWebView?) {
         guard let webView else {
             if currentWebView != nil {
@@ -100,19 +107,32 @@ struct PersistentHostingContainer<Content: View>: NSViewRepresentable {
     }
 }
 
+/// NSHostingView subclass that strictly ignores hit-testing when hidden (macOS 26/27 NSHostingView
+/// does not always check `isHidden` in its overridden `hitTest(_:)`, allowing hidden overlays to
+/// swallow clicks and drag events meant for underlying WKWebViews).
+final class HideableHostingView<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        return super.hitTest(point)
+    }
+}
+
 final class PersistentHostNSView<Content: View>: NSView {
-    let hostingView: NSHostingView<Content>
+    let hostingView: HideableHostingView<Content>
     private let minRetainedSize: NSSize
     private var paneVisible: Bool
 
     init(rootView: Content, minRetainedSize: NSSize, initiallyVisible: Bool) {
-        self.hostingView = NSHostingView(rootView: rootView)
+        self.hostingView = HideableHostingView(rootView: rootView)
         self.minRetainedSize = minRetainedSize
         self.paneVisible = initiallyVisible
         super.init(frame: NSRect(origin: .zero, size: minRetainedSize))
         wantsLayer = true
+        isHidden = !initiallyVisible
         hostingView.translatesAutoresizingMaskIntoConstraints = true
-        hostingView.frame = NSRect(origin: .zero, size: minRetainedSize)
+        hostingView.frame = initiallyVisible
+            ? NSRect(origin: .zero, size: minRetainedSize)
+            : NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: minRetainedSize)
         hostingView.isHidden = !initiallyVisible
         addSubview(hostingView)
     }
@@ -121,12 +141,25 @@ final class PersistentHostNSView<Content: View>: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard paneVisible && !isHidden else { return nil }
+        return super.hitTest(point)
+    }
+
     func setPaneVisible(_ visible: Bool) {
         guard paneVisible != visible else { return }
         paneVisible = visible
+        isHidden = !visible
         hostingView.isHidden = !visible
         if visible {
             needsLayout = true
+            layoutSubtreeIfNeeded()
+        } else {
+            let keptSize = NSSize(
+                width: max(minRetainedSize.width, hostingView.frame.width),
+                height: max(minRetainedSize.height, hostingView.frame.height)
+            )
+            hostingView.frame = NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: keptSize)
         }
     }
 

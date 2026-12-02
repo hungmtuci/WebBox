@@ -1794,9 +1794,9 @@ private final class WorkspaceSplitDividerNSView: NSView {
 private final class WorkspaceSplitContentNSView: NSView {
     var onSplitWidthChanged: ((CGFloat) -> Void)?
 
-    private let accountsHost: NSHostingView<WorkspaceAccountsAreaView>
+    private let accountsHost: HideableHostingView<WorkspaceAccountsAreaView>
     private let dividerView = WorkspaceSplitDividerNSView()
-    private let inAppHost: NSHostingView<InAppBrowserPaneView>
+    private let inAppHost: HideableHostingView<InAppBrowserPaneView>
 
     private var isInAppVisible: Bool = false
     private var layoutMode: InAppBrowserLayoutMode = .splitRight
@@ -1804,8 +1804,8 @@ private final class WorkspaceSplitContentNSView: NSView {
     private var dragStartWidth: CGFloat = 460
 
     override init(frame frameRect: NSRect) {
-        self.accountsHost = NSHostingView(rootView: WorkspaceAccountsAreaView())
-        self.inAppHost = NSHostingView(rootView: InAppBrowserPaneView())
+        self.accountsHost = HideableHostingView(rootView: WorkspaceAccountsAreaView())
+        self.inAppHost = HideableHostingView(rootView: InAppBrowserPaneView())
         super.init(frame: frameRect)
         wantsLayer = true
 
@@ -1829,7 +1829,7 @@ private final class WorkspaceSplitContentNSView: NSView {
         addSubview(dividerView)
 
         inAppHost.translatesAutoresizingMaskIntoConstraints = true
-        inAppHost.frame = NSRect(x: 0, y: 0, width: 460, height: 600)
+        inAppHost.frame = NSRect(x: -10_000, y: -10_000, width: 460, height: 600)
         inAppHost.isHidden = true
         addSubview(inAppHost)
     }
@@ -1839,6 +1839,18 @@ private final class WorkspaceSplitContentNSView: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        for subview in subviews.reversed() where !subview.isHidden {
+            if let hit = subview.hitTest(local) {
+                return hit
+            }
+        }
+        return nil
+    }
 
     func update(
         isInAppVisible: Bool,
@@ -1861,6 +1873,17 @@ private final class WorkspaceSplitContentNSView: NSView {
         return min(maxAllowed, max(320, splitWidth))
     }
 
+    private func parkOffscreen(_ view: NSView, fallbackSize: NSSize) {
+        let keptSize = NSSize(
+            width: max(fallbackSize.width, view.frame.width),
+            height: max(fallbackSize.height, view.frame.height)
+        )
+        let offscreen = NSRect(origin: NSPoint(x: -10_000, y: -10_000), size: keptSize)
+        if view.frame != offscreen {
+            view.frame = offscreen
+        }
+    }
+
     override func layout() {
         super.layout()
         let w = bounds.width
@@ -1873,11 +1896,13 @@ private final class WorkspaceSplitContentNSView: NSView {
             if accountsHost.frame != fullRect { accountsHost.frame = fullRect }
             if !dividerView.isHidden { dividerView.isHidden = true }
             if !inAppHost.isHidden { inAppHost.isHidden = true }
+            parkOffscreen(inAppHost, fallbackSize: NSSize(width: 460, height: max(400, h)))
             return
         }
 
         if layoutMode == .fullOverlay {
             if !accountsHost.isHidden { accountsHost.isHidden = true }
+            parkOffscreen(accountsHost, fallbackSize: NSSize(width: max(400, w), height: max(400, h)))
             if !dividerView.isHidden { dividerView.isHidden = true }
             if inAppHost.isHidden { inAppHost.isHidden = false }
             let fullRect = NSRect(x: 0, y: 0, width: w, height: h)
