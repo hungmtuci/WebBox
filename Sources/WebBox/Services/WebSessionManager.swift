@@ -918,6 +918,8 @@ final class WebSessionManager: NSObject {
     private var inAppTabRuntimeModels: [UUID: InAppTabRuntimeModel] = [:]
     private var instanceControllers: [UUID: InstanceWebController] = [:]
     private var inAppTabControllers: [UUID: InAppTabWebController] = [:]
+    private var pooledInAppTabControllers: [UUID: [InAppTabWebController]] = [:]
+    private static let maxPooledInAppTabsPerProfile = 2
     private var detachedWindows: [UUID: DetachedInstanceWindow] = [:]
     private var authWindows: [UUID: AuthPopupWindow] = [:]
     private var imagePreviewWindows: [UUID: ImagePreviewWindow] = [:]
@@ -1193,6 +1195,7 @@ final class WebSessionManager: NSObject {
         if let ctrl = instanceControllers.removeValue(forKey: instance.id) {
             ctrl.teardown()
         }
+        drainPooledInAppTabControllers(for: instance.profileID)
         _ = webView(for: instance)
         WorkspaceStore.shared.showToast("Đã xoá sạch phiên đăng nhập & bộ nhớ đệm của \(instance.displayTitle)")
     }
@@ -1225,6 +1228,7 @@ final class WebSessionManager: NSObject {
         refreshUnreadSummary()
 
         if let profileID {
+            drainPooledInAppTabControllers(for: profileID)
             Task { @MainActor in
                 try? await WKWebsiteDataStore.remove(forIdentifier: profileID)
             }
@@ -1293,6 +1297,18 @@ final class WebSessionManager: NSObject {
         if let existing = inAppTabControllers[tab.id] {
             return existing.webView
         }
+        if let profileID = tab.profileID,
+           var bucket = pooledInAppTabControllers[profileID],
+           let recycled = bucket.popLast() {
+            if bucket.isEmpty {
+                pooledInAppTabControllers.removeValue(forKey: profileID)
+            } else {
+                pooledInAppTabControllers[profileID] = bucket
+            }
+            recycled.reuse(for: tab)
+            inAppTabControllers[tab.id] = recycled
+            return recycled.webView
+        }
         let ctrl = InAppTabWebController(tab: tab, manager: self)
         inAppTabControllers[tab.id] = ctrl
         ctrl.loadInitial()
@@ -1318,9 +1334,22 @@ final class WebSessionManager: NSObject {
 
     func destroyInAppTabWebView(tabID: UUID) {
         if let ctrl = inAppTabControllers.removeValue(forKey: tabID) {
-            ctrl.teardown()
+            if let profileID = ctrl.tab.profileID,
+               (pooledInAppTabControllers[profileID]?.count ?? 0) < Self.maxPooledInAppTabsPerProfile {
+                ctrl.resetForPool()
+                pooledInAppTabControllers[profileID, default: []].append(ctrl)
+            } else {
+                ctrl.teardown()
+            }
         }
         inAppTabRuntimeModels.removeValue(forKey: tabID)
+    }
+
+    private func drainPooledInAppTabControllers(for profileID: UUID) {
+        guard let pooled = pooledInAppTabControllers.removeValue(forKey: profileID) else { return }
+        for ctrl in pooled {
+            ctrl.teardown()
+        }
     }
 
     // MARK: - OAuth Popup & Deferred Catcher Helpers
@@ -1876,12 +1905,13 @@ private final class InstanceWebController: NSObject, WKNavigationDelegate, WKUID
 
 @MainActor
 private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
-    let tab: InAppBrowserTab
+    var tab: InAppBrowserTab
     weak var manager: WebSessionManager?
     let webView: WebBoxWKWebView
     private var observations: [NSKeyValueObservation] = []
     private var lastReportedProgress: Double = -1
     private var isTornDown: Bool = false
+    private var isPooled: Bool = false
 
     private static let bridgeHandlerName = "webboxBridge"
 
@@ -1934,8 +1964,29 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         webView.load(URLRequest(url: tab.initialURL))
     }
 
+    func resetForPool() {
+        isPooled = true
+        lastReportedProgress = -1
+        webView.stopLoading()
+        webView.isHidden = true
+        webView.lastContextHit = nil
+        if let blank = URL(string: "about:blank") {
+            webView.load(URLRequest(url: blank))
+        }
+    }
+
+    func reuse(for newTab: InAppBrowserTab) {
+        self.tab = newTab
+        self.isPooled = false
+        self.lastReportedProgress = -1
+        webView.ownerInstanceID = newTab.ownerInstanceID
+        webView.lastContextHit = nil
+        loadInitial()
+    }
+
     func teardown() {
         isTornDown = true
+        isPooled = false
         observations.removeAll()
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.bridgeHandlerName)
@@ -1964,7 +2015,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         observations.append(
             webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown,
+                    guard let self, !self.isTornDown, !self.isPooled,
                           let rt = self.manager?.existingRuntime(forTabID: self.tab.id) else { return }
                     rt.updateURL(wv.url)
                     rt.updateTitle(wv.title)
@@ -1977,7 +2028,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         observations.append(
             webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown,
+                    guard let self, !self.isTornDown, !self.isPooled,
                           let rt = self.manager?.existingRuntime(forTabID: self.tab.id) else { return }
                     rt.updateURL(wv.url)
                     rt.updateTitle(wv.title)
@@ -1988,7 +2039,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         observations.append(
             webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown,
+                    guard let self, !self.isTornDown, !self.isPooled,
                           let rt = self.manager?.existingRuntime(forTabID: self.tab.id) else { return }
                     rt.updateURL(wv.url)
                     rt.updateTitle(wv.title)
@@ -2001,7 +2052,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         observations.append(
             webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isTornDown else { return }
+                    guard let self, !self.isTornDown, !self.isPooled else { return }
                     let p = wv.estimatedProgress
                     guard abs(p - self.lastReportedProgress) >= 0.03 || p <= 0.01 || p >= 0.99 else { return }
                     self.lastReportedProgress = p

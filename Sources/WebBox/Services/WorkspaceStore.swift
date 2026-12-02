@@ -656,27 +656,21 @@ final class WorkspaceStore: ObservableObject {
     // MARK: - Spaces & Sidebar Layout
 
     func setSidebarDisplayMode(_ mode: SidebarDisplayMode) {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            preferences.sidebarDisplayMode = mode
-        }
+        preferences.sidebarDisplayMode = mode
         save()
     }
 
     func toggleLeftSidebar() {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            preferences.isSidebarVisible.toggle()
-        }
+        preferences.isSidebarVisible.toggle()
         save()
     }
 
     func toggleSidebarCompactMode() {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            if !preferences.isSidebarVisible {
-                preferences.isSidebarVisible = true
-                preferences.isSidebarCompact = true
-            } else {
-                preferences.isSidebarCompact.toggle()
-            }
+        if !preferences.isSidebarVisible {
+            preferences.isSidebarVisible = true
+            preferences.isSidebarCompact = true
+        } else {
+            preferences.isSidebarCompact.toggle()
         }
         save()
     }

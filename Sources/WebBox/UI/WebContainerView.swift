@@ -2,10 +2,11 @@ import SwiftUI
 import AppKit
 import WebKit
 
-/// Hosts a persistent WebBoxWKWebView inside an AppKit container so switching between multiple
-/// Zalo / Facebook / Gmail accounts happens in 0ms without unloading or reloading the DOM.
+/// Hosts persistent WebBoxWKWebView instances inside a single AppKit container so switching between
+/// accounts or in-app tabs happens in 0ms via visibility toggling without triggering repeated
+/// addSubview/removeFromSuperview KVO dependency registrations.
 struct HostedWebViewContainer: NSViewRepresentable {
-    let webView: WebBoxWKWebView
+    let webView: WebBoxWKWebView?
 
     func makeNSView(context: Context) -> WebHostWrapperNSView {
         let host = WebHostWrapperNSView()
@@ -30,23 +31,313 @@ final class WebHostWrapperNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func attach(webView: WebBoxWKWebView) {
-        if currentWebView === webView && webView.superview === self {
+    func attach(webView: WebBoxWKWebView?) {
+        guard let webView else {
+            if currentWebView != nil {
+                for sub in subviews where !sub.isHidden {
+                    sub.isHidden = true
+                }
+                currentWebView = nil
+            }
             return
         }
 
-        subviews.forEach { $0.removeFromSuperview() }
-        webView.removeFromSuperview()
+        if currentWebView === webView && webView.superview === self && !webView.isHidden {
+            return
+        }
 
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(webView)
-        NSLayoutConstraint.activate([
-            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            webView.topAnchor.constraint(equalTo: topAnchor),
-            webView.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
+        for sub in subviews where sub !== webView && !sub.isHidden {
+            sub.isHidden = true
+        }
+
+        if webView.superview !== self {
+            webView.removeFromSuperview()
+            webView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(webView)
+            NSLayoutConstraint.activate([
+                webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                webView.topAnchor.constraint(equalTo: topAnchor),
+                webView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+        }
+
+        if webView.isHidden {
+            webView.isHidden = false
+        }
         currentWebView = webView
+    }
+}
+
+/// Keeps an NSHostingView permanently mounted inside an AppKit container and toggles `isHidden`
+/// instead of letting SwiftUI cull/recreate `_NSGraphicsView` subviews via `.opacity(0)` or zero frames.
+struct PersistentHostingContainer<Content: View>: NSViewRepresentable {
+    let isVisible: Bool
+    let minRetainedSize: NSSize
+    let content: () -> Content
+
+    init(
+        isVisible: Bool,
+        minRetainedSize: NSSize = NSSize(width: 240, height: 400),
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isVisible = isVisible
+        self.minRetainedSize = minRetainedSize
+        self.content = content
+    }
+
+    func makeNSView(context: Context) -> PersistentHostNSView<Content> {
+        let host = PersistentHostNSView(
+            rootView: content(),
+            minRetainedSize: minRetainedSize,
+            initiallyVisible: isVisible
+        )
+        return host
+    }
+
+    func updateNSView(_ nsView: PersistentHostNSView<Content>, context: Context) {
+        nsView.setPaneVisible(isVisible)
+    }
+}
+
+final class PersistentHostNSView<Content: View>: NSView {
+    let hostingView: NSHostingView<Content>
+    private let minRetainedSize: NSSize
+    private var paneVisible: Bool
+
+    init(rootView: Content, minRetainedSize: NSSize, initiallyVisible: Bool) {
+        self.hostingView = NSHostingView(rootView: rootView)
+        self.minRetainedSize = minRetainedSize
+        self.paneVisible = initiallyVisible
+        super.init(frame: NSRect(origin: .zero, size: minRetainedSize))
+        wantsLayer = true
+        hostingView.translatesAutoresizingMaskIntoConstraints = true
+        hostingView.frame = NSRect(origin: .zero, size: minRetainedSize)
+        hostingView.isHidden = !initiallyVisible
+        addSubview(hostingView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setPaneVisible(_ visible: Bool) {
+        guard paneVisible != visible else { return }
+        paneVisible = visible
+        hostingView.isHidden = !visible
+        if visible {
+            needsLayout = true
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard paneVisible else { return }
+        let b = bounds
+        if b.width >= 1 && b.height >= 1 {
+            if hostingView.frame != b {
+                hostingView.frame = b
+            }
+        }
+    }
+}
+
+/// Pure CALayer-backed progress bar that never adds/removes NSView subviews or wakes CVDisplayLink.
+struct NativeProgressBarView: NSViewRepresentable {
+    let isVisible: Bool
+    let progress: Double
+    let accentHex: String
+    let height: CGFloat
+
+    func makeNSView(context: Context) -> NativeProgressBarNSView {
+        let view = NativeProgressBarNSView()
+        view.update(isVisible: isVisible, progress: progress, accentHex: accentHex, height: height)
+        return view
+    }
+
+    func updateNSView(_ nsView: NativeProgressBarNSView, context: Context) {
+        nsView.update(isVisible: isVisible, progress: progress, accentHex: accentHex, height: height)
+    }
+}
+
+final class NativeProgressBarNSView: NSView {
+    private let barLayer = CAGradientLayer()
+    private var currentProgress: Double = 0
+    private var currentAccentHex: String = ""
+    private var currentHeight: CGFloat = 2.5
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        barLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        barLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        barLayer.isHidden = true
+        layer?.addSublayer(barLayer)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(isVisible: Bool, progress: Double, accentHex: String, height: CGFloat) {
+        let clamped = min(1.0, max(0.0, progress))
+        if isHidden == isVisible {
+            isHidden = !isVisible
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        barLayer.isHidden = !isVisible
+        if currentAccentHex != accentHex {
+            currentAccentHex = accentHex
+            let primary = NSColor(Color(hex: accentHex)).cgColor
+            barLayer.colors = [primary, NSColor.systemCyan.cgColor]
+        }
+        currentProgress = clamped
+        currentHeight = height
+        if isVisible {
+            updateBarFrame()
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        guard !isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updateBarFrame()
+        CATransaction.commit()
+    }
+
+    private func updateBarFrame() {
+        let w = bounds.width
+        let barW = w > 0 ? max(24, w * CGFloat(currentProgress)) : 0
+        barLayer.frame = CGRect(x: 0, y: 0, width: barW, height: currentHeight)
+    }
+}
+
+/// Layer-backed selection pill that updates its backgroundColor in place without SwiftUI view churn.
+struct SelectionHighlightBackground: NSViewRepresentable {
+    let isActive: Bool
+    let cornerRadius: CGFloat
+    let activeAlpha: CGFloat
+
+    func makeNSView(context: Context) -> SelectionHighlightNSView {
+        let view = SelectionHighlightNSView()
+        view.update(isActive: isActive, cornerRadius: cornerRadius, activeAlpha: activeAlpha)
+        return view
+    }
+
+    func updateNSView(_ nsView: SelectionHighlightNSView, context: Context) {
+        nsView.update(isActive: isActive, cornerRadius: cornerRadius, activeAlpha: activeAlpha)
+    }
+}
+
+final class SelectionHighlightNSView: NSView {
+    private var lastActive: Bool?
+    private var lastRadius: CGFloat = -1
+    private var lastAlpha: CGFloat = -1
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(isActive: Bool, cornerRadius: CGFloat, activeAlpha: CGFloat) {
+        guard lastActive != isActive || lastRadius != cornerRadius || lastAlpha != activeAlpha else { return }
+        lastActive = isActive
+        lastRadius = cornerRadius
+        lastAlpha = activeAlpha
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.cornerRadius = cornerRadius
+        layer?.backgroundColor = isActive
+            ? NSColor.controlAccentColor.withAlphaComponent(activeAlpha).cgColor
+            : NSColor.clear.cgColor
+        CATransaction.commit()
+    }
+}
+
+/// Layer-backed left indicator bar for compact rail cells (zero addSubview on selection change).
+struct CompactActiveIndicatorView: NSViewRepresentable {
+    let isActive: Bool
+    let isSplitSecondary: Bool
+
+    func makeNSView(context: Context) -> CompactActiveIndicatorNSView {
+        let view = CompactActiveIndicatorNSView()
+        view.update(isActive: isActive, isSplitSecondary: isSplitSecondary)
+        return view
+    }
+
+    func updateNSView(_ nsView: CompactActiveIndicatorNSView, context: Context) {
+        nsView.update(isActive: isActive, isSplitSecondary: isSplitSecondary)
+    }
+}
+
+final class CompactActiveIndicatorNSView: NSView {
+    private let pillLayer = CALayer()
+    private var lastActive: Bool?
+    private var lastSplit: Bool?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.addSublayer(pillLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(isActive: Bool, isSplitSecondary: Bool) {
+        guard lastActive != isActive || lastSplit != isSplitSecondary else { return }
+        lastActive = isActive
+        lastSplit = isSplitSecondary
+        let visible = isActive || isSplitSecondary
+        if isHidden == visible {
+            isHidden = !visible
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.isHidden = !visible
+        if visible {
+            pillLayer.backgroundColor = isActive
+                ? NSColor.controlAccentColor.cgColor
+                : NSColor.systemBlue.withAlphaComponent(0.65).cgColor
+            updatePillFrame()
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        guard !isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updatePillFrame()
+        CATransaction.commit()
+    }
+
+    private func updatePillFrame() {
+        let isActive = lastActive ?? false
+        let w: CGFloat = isActive ? 3.5 : 3.0
+        let h: CGFloat = isActive ? 22.0 : 14.0
+        let y = (bounds.height - h) / 2.0
+        pillLayer.frame = CGRect(x: 2, y: y, width: w, height: h)
+        pillLayer.cornerRadius = w / 2.0
     }
 }
 
@@ -57,20 +348,27 @@ struct InstanceWebPaneView: View {
 
     var body: some View {
         let runtime = sessionManager.runtime(for: instance.id)
+        let isInteractiveWebViewVisible = !runtime.isDetachedInWindow && !runtime.isHibernated
 
         ZStack(alignment: .top) {
+            HostedWebViewContainer(
+                webView: isInteractiveWebViewVisible ? sessionManager.webView(for: instance) : nil
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(isInteractiveWebViewVisible)
+
             if runtime.isDetachedInWindow {
                 detachedPlaceholderView
             } else if runtime.isHibernated {
                 hibernatedPlaceholderView
-            } else {
-                HostedWebViewContainer(webView: sessionManager.webView(for: instance))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if runtime.isLoading && !runtime.isHibernated && !runtime.isDetachedInWindow {
-                WebPaneLoadingBarView(accentHex: instance.accentHex, runtime: runtime)
-            }
+            WebPaneLoadingBarView(
+                accentHex: instance.accentHex,
+                runtime: runtime,
+                isAllowedToShow: isInteractiveWebViewVisible
+            )
+            .allowsHitTesting(false)
         }
     }
 
@@ -150,23 +448,18 @@ struct InstanceWebPaneView: View {
 private struct WebPaneLoadingBarView: View {
     let accentHex: String
     let runtime: InstanceRuntimeModel
+    let isAllowedToShow: Bool
 
     var body: some View {
-        GeometryReader { geo in
-            Rectangle()
-                .fill(
-                    LinearGradient(
-                        colors: [Color(hex: accentHex), .cyan],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-                .frame(
-                    width: max(24, geo.size.width * max(0.08, runtime.estimatedProgress)),
-                    height: 2.5
-                )
-                .animation(.easeOut(duration: 0.18), value: runtime.estimatedProgress)
-        }
+        let isVisible = isAllowedToShow && runtime.isLoading
+        let progress = isVisible ? max(0.08, runtime.estimatedProgress) : 0.0
+
+        NativeProgressBarView(
+            isVisible: isVisible,
+            progress: progress,
+            accentHex: accentHex,
+            height: 2.5
+        )
         .frame(height: 2.5)
     }
 }

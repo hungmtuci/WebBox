@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Authentic macOS Sidebar Vibrancy background for the Compact Icon-Only Rail.
+/// Authentic macOS Sidebar Vibrancy background for the unified Sidebar & Compact Icon Rail.
 private struct SidebarVibrancyBackground: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -12,73 +12,85 @@ private struct SidebarVibrancyBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = .sidebar
-        nsView.blendingMode = .behindWindow
+        if nsView.material != .sidebar {
+            nsView.material = .sidebar
+        }
+        if nsView.blendingMode != .behindWindow {
+            nsView.blendingMode = .behindWindow
+        }
     }
+}
+
+@MainActor
+@Observable
+private final class WorkspaceLayoutModel {
+    static let shared = WorkspaceLayoutModel()
+    var expandedSidebarWidth: CGFloat = 236
+    @ObservationIgnored var sidebarDragStartWidth: CGFloat? = nil
+    var inAppBrowserSplitWidth: CGFloat = 460
+    @ObservationIgnored var inAppDragStartWidth: CGFloat? = nil
+    var secondarySplitFraction: CGFloat = 0.5
+    @ObservationIgnored var secondaryDragStartFraction: CGFloat? = nil
 }
 
 struct MainWorkspaceView: View {
     @ObservedObject var store = WorkspaceStore.shared
     @ObservedObject var updater = UpdateCheckerService.shared
+    private let layout = WorkspaceLayoutModel.shared
 
-    private var sidebarVisibilityBinding: Binding<NavigationSplitViewVisibility> {
-        Binding(
-            get: {
-                (store.preferences.isSidebarVisible && !store.preferences.isSidebarCompact) ? .all : .detailOnly
-            },
-            set: { newValue in
-                let wantsFullColumn = (newValue != .detailOnly)
-                if wantsFullColumn {
-                    if !store.preferences.isSidebarVisible || store.preferences.isSidebarCompact {
-                        store.preferences.isSidebarVisible = true
-                        store.preferences.isSidebarCompact = false
-                        store.save()
-                    }
-                } else {
-                    if !store.preferences.isSidebarCompact && store.preferences.isSidebarVisible {
-                        store.preferences.isSidebarVisible = false
-                        store.save()
-                    }
-                }
-            }
-        )
+    private var isExpandedSidebarVisible: Bool {
+        store.preferences.isSidebarVisible && !store.preferences.isSidebarCompact
     }
 
-    private var activeSelectionBinding: Binding<UUID?> {
-        Binding(
-            get: {
-                store.activeInstance?.id
-            },
-            set: { newID in
-                if let id = newID, id != store.activeInstanceID {
-                    store.selectInstance(id)
-                }
-            }
-        )
+    private var isCompactSidebarVisible: Bool {
+        store.preferences.isSidebarVisible && store.preferences.isSidebarCompact
+    }
+
+    private var effectiveSidebarWidth: CGFloat {
+        guard store.preferences.isSidebarVisible else { return 0 }
+        return store.preferences.isSidebarCompact ? 64 : layout.expandedSidebarWidth
     }
 
     var body: some View {
         ZStack {
             if store.isStandaloneMode {
-                NavigationStack {
-                    WorkspaceDetailPaneView()
-                }
+                WorkspaceDetailPaneView()
             } else {
-                NavigationSplitView(columnVisibility: sidebarVisibilityBinding) {
-                    sidebarColumnView
-                        .navigationSplitViewColumnWidth(min: 208, ideal: 236, max: 300)
-                } detail: {
-                    HStack(spacing: 0) {
-                        if store.preferences.isSidebarVisible && store.preferences.isSidebarCompact {
-                            compactIconRailView
-                                .transition(.move(edge: .leading).combined(with: .opacity))
-                            Divider()
+                HStack(spacing: 0) {
+                    // Single persistent sidebar host: switches instantaneously between Expanded (236pt),
+                    // Compact Icon Rail (64pt), and Hidden (0pt) via AppKit NSView.isHidden so SwiftUI
+                    // never culls/recreates _NSGraphicsView subviews or leaks KVO dependency contexts.
+                    ZStack(alignment: .leading) {
+                        PersistentHostingContainer(
+                            isVisible: isExpandedSidebarVisible,
+                            minRetainedSize: NSSize(width: 236, height: 400)
+                        ) {
+                            ExpandedSidebarColumnView()
                         }
+                        .frame(width: layout.expandedSidebarWidth)
+                        .allowsHitTesting(isExpandedSidebarVisible)
+                        .accessibilityHidden(!isExpandedSidebarVisible)
 
-                        WorkspaceDetailPaneView()
+                        PersistentHostingContainer(
+                            isVisible: isCompactSidebarVisible,
+                            minRetainedSize: NSSize(width: 64, height: 400)
+                        ) {
+                            CompactIconRailView()
+                        }
+                        .frame(width: 64)
+                        .allowsHitTesting(isCompactSidebarVisible)
+                        .accessibilityHidden(!isCompactSidebarVisible)
                     }
+                    .frame(width: effectiveSidebarWidth, alignment: .leading)
+                    .clipped()
+                    .background(SidebarVibrancyBackground())
+                    .allowsHitTesting(store.preferences.isSidebarVisible)
+
+                    sidebarResizeDivider
+
+                    WorkspaceDetailPaneView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .navigationSplitViewStyle(.balanced)
             }
 
             // Smart Link Choice Popup ("Ask Every Time" mode)
@@ -116,6 +128,38 @@ struct MainWorkspaceView: View {
         .sheet(isPresented: $store.isDedicatedAppsManagerPresented) {
             DedicatedAppsManagerSheetView()
         }
+    }
+
+    private var sidebarResizeDivider: some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor).opacity(store.preferences.isSidebarVisible ? 1 : 0.0001))
+            .frame(width: store.preferences.isSidebarVisible ? 1 : 0)
+            .overlay(
+                Color.clear
+                    .frame(width: isExpandedSidebarVisible ? 6 : 0)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if hovering && isExpandedSidebarVisible {
+                            NSCursor.resizeLeftRight.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { value in
+                                guard isExpandedSidebarVisible else { return }
+                                if layout.sidebarDragStartWidth == nil {
+                                    layout.sidebarDragStartWidth = layout.expandedSidebarWidth
+                                }
+                                let base = layout.sidebarDragStartWidth ?? layout.expandedSidebarWidth
+                                layout.expandedSidebarWidth = min(300, max(208, base + value.translation.width))
+                            }
+                            .onEnded { _ in
+                                layout.sidebarDragStartWidth = nil
+                            }
+                    )
+            )
     }
 
     // MARK: - Interactive Toast Banner (Click Download Notification -> Reveal in Finder)
@@ -207,34 +251,57 @@ struct MainWorkspaceView: View {
         }
     }
 
-    // MARK: - Full Expanded Vibrancy Sidebar
+}
 
-    private var sidebarColumnView: some View {
+// MARK: - Full Expanded Vibrancy Sidebar (Isolated Persistent NSHostingView)
+
+private struct ExpandedSidebarColumnView: View {
+    @ObservedObject var store = WorkspaceStore.shared
+
+    private var isExpandedSidebarVisible: Bool {
+        store.preferences.isSidebarVisible && !store.preferences.isSidebarCompact
+    }
+
+    var body: some View {
         let visibleInstances = store.filteredInstances
-        let indexByID = Dictionary(
-            uniqueKeysWithValues: visibleInstances.enumerated().map { ($0.element.id, $0.offset) }
-        )
+        let activeID = store.activeInstance?.id
         let showLabels = store.preferences.showAccountLabelsInSidebar
         let splitSecondaryID = store.secondarySplitInstanceID
-        return List(selection: activeSelectionBinding) {
-            Section {
-                ForEach(visibleInstances) { instance in
-                    SidebarAccountRowView(
-                        instance: instance,
-                        shortcutIndex: indexByID[instance.id],
-                        showAccountLabel: showLabels,
-                        isSplitSecondary: splitSecondaryID == instance.id
-                    )
+
+        VStack(spacing: 0) {
+            sidebarSectionHeader
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 2) {
+                    ForEach(Array(visibleInstances.enumerated()), id: \.element.id) { idx, instance in
+                        SidebarAccountRowView(
+                            instance: instance,
+                            shortcutIndex: idx,
+                            isActive: activeID == instance.id,
+                            showAccountLabel: showLabels,
+                            isSplitSecondary: splitSecondaryID == instance.id
+                        )
+                        .draggable(instance.id.uuidString)
+                        .dropDestination(for: String.self) { items, _ in
+                            guard let draggedIDStr = items.first,
+                                  let draggedID = UUID(uuidString: draggedIDStr),
+                                  let fromIdx = visibleInstances.firstIndex(where: { $0.id == draggedID }),
+                                  fromIdx != idx else {
+                                return false
+                            }
+                            let toOffset = fromIdx < idx ? idx + 1 : idx
+                            store.moveInstances(from: IndexSet(integer: fromIdx), to: toOffset)
+                            return true
+                        }
+                    }
                 }
-                .onMove { source, destination in
-                    store.moveInstances(from: source, to: destination)
-                }
-            } header: {
-                sidebarSectionHeader
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+
             sidebarBottomBar
         }
     }
@@ -250,7 +317,7 @@ struct MainWorkspaceView: View {
             Spacer(minLength: 4)
 
             if !store.spaces.isEmpty {
-                spaceFilterMenu(iconOnly: true)
+                SidebarSpaceFilterMenu(iconOnly: true)
             }
 
             Button {
@@ -266,8 +333,159 @@ struct MainWorkspaceView: View {
         .textCase(nil)
     }
 
-    @ViewBuilder
-    private func spaceFilterMenu(iconOnly: Bool) -> some View {
+    private var sidebarBottomBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+
+            HStack(spacing: 8) {
+                Button {
+                    store.isCatalogPresented = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus.circle.fill")
+                            .symbolRenderingMode(.hierarchical)
+                        Text(L10n.addApp)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.addAppTooltip)
+
+                Spacer(minLength: 2)
+
+                SidebarUpdateStatusControl(allowSpinner: isExpandedSidebarVisible)
+
+                Button {
+                    store.isDedicatedAppsManagerPresented = true
+                } label: {
+                    Image(systemName: "app.badge.checkmark")
+                        .font(.callout)
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.dedicatedAppTooltip)
+
+                Button {
+                    store.isGlobalSettingsPresented = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.callout)
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.globalSettingsTooltip)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(.bar)
+        }
+    }
+}
+
+// MARK: - Compact Icon-Only Sidebar Rail (Isolated Persistent NSHostingView)
+
+private struct CompactIconRailView: View {
+    @ObservedObject var store = WorkspaceStore.shared
+
+    private var isCompactSidebarVisible: Bool {
+        store.preferences.isSidebarVisible && store.preferences.isSidebarCompact
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                Button {
+                    store.setSidebarDisplayMode(.expanded)
+                } label: {
+                    Image(systemName: "arrow.right.to.line")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(L10n.sidebarExpandTooltip)
+
+                if !store.spaces.isEmpty {
+                    SidebarSpaceFilterMenu(iconOnly: false)
+                        .padding(.bottom, 2)
+                }
+            }
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
+            Divider()
+                .padding(.horizontal, 10)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                let activeID = store.activeInstance?.id
+                let splitSecondaryID = store.secondarySplitInstanceID
+                VStack(spacing: 8) {
+                    ForEach(Array(store.filteredInstances.enumerated()), id: \.element.id) { index, instance in
+                        CompactAccountIconCellView(
+                            instance: instance,
+                            index: index,
+                            isActive: activeID == instance.id,
+                            isSplitSecondary: splitSecondaryID == instance.id
+                        )
+                    }
+                }
+                .padding(.vertical, 10)
+            }
+
+            Divider()
+                .padding(.horizontal, 10)
+
+            VStack(spacing: 8) {
+                Button {
+                    store.isCatalogPresented = true
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title3)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 36, height: 30)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.newAppAccountTooltip)
+
+                SidebarUpdateStatusControl(allowSpinner: isCompactSidebarVisible)
+
+                Button {
+                    store.isDedicatedAppsManagerPresented = true
+                } label: {
+                    Image(systemName: "app.badge.checkmark")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.newAppDedicatedTooltip)
+
+                Button {
+                    store.isGlobalSettingsPresented = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 26)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.globalSettingsTooltip)
+            }
+            .padding(.vertical, 10)
+        }
+    }
+}
+
+private struct SidebarSpaceFilterMenu: View {
+    let iconOnly: Bool
+    @ObservedObject var store = WorkspaceStore.shared
+
+    var body: some View {
         Menu {
             Button {
                 store.selectedSpaceID = nil
@@ -318,154 +536,13 @@ struct MainWorkspaceView: View {
         .fixedSize()
         .help(L10n.filterBySpace)
     }
+}
 
-    // Native macOS Bottom Action Bar inside Full Sidebar
-    private var sidebarBottomBar: some View {
-        VStack(spacing: 0) {
-            Divider()
+private struct SidebarUpdateStatusControl: View {
+    let allowSpinner: Bool
+    @ObservedObject var updater = UpdateCheckerService.shared
 
-            HStack(spacing: 8) {
-                Button {
-                    store.isCatalogPresented = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus.circle.fill")
-                            .symbolRenderingMode(.hierarchical)
-                        Text(L10n.addApp)
-                            .font(.callout.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .buttonStyle(.borderless)
-                .help(L10n.addAppTooltip)
-
-                Spacer(minLength: 2)
-
-                sidebarUpdateStatusControl
-
-                Button {
-                    store.isDedicatedAppsManagerPresented = true
-                } label: {
-                    Image(systemName: "app.badge.checkmark")
-                        .font(.callout)
-                }
-                .buttonStyle(.borderless)
-                .help(L10n.dedicatedAppTooltip)
-
-                Button {
-                    store.isGlobalSettingsPresented = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.callout)
-                }
-                .buttonStyle(.borderless)
-                .help(L10n.globalSettingsTooltip)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(.bar)
-        }
-    }
-
-    // MARK: - Compact Icon-Only Sidebar Rail (64pt Vibrancy Rail)
-
-    private var compactIconRailView: some View {
-        VStack(spacing: 0) {
-            // Top Expand / Space Filter Header
-            VStack(spacing: 6) {
-                Button {
-                    store.setSidebarDisplayMode(.expanded)
-                } label: {
-                    Image(systemName: "arrow.right.to.line")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.primary.opacity(0.06))
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(L10n.sidebarExpandTooltip)
-
-                if !store.spaces.isEmpty {
-                    spaceFilterMenu(iconOnly: false)
-                        .padding(.bottom, 2)
-                }
-            }
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-
-            Divider()
-                .padding(.horizontal, 10)
-
-            // Scrollable App Icons Column
-            ScrollView(.vertical, showsIndicators: false) {
-                let activeID = store.activeInstance?.id
-                let splitSecondaryID = store.secondarySplitInstanceID
-                LazyVStack(spacing: 8) {
-                    ForEach(Array(store.filteredInstances.enumerated()), id: \.element.id) { index, instance in
-                        CompactAccountIconCellView(
-                            instance: instance,
-                            index: index,
-                            isActive: activeID == instance.id,
-                            isSplitSecondary: splitSecondaryID == instance.id
-                        )
-                    }
-                }
-                .padding(.vertical, 10)
-            }
-
-            Divider()
-                .padding(.horizontal, 10)
-
-            // Compact Bottom Controls
-            VStack(spacing: 8) {
-                Button {
-                    store.isCatalogPresented = true
-                } label: {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title3)
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 36, height: 30)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.newAppAccountTooltip)
-
-                sidebarUpdateStatusControl
-
-                Button {
-                    store.isDedicatedAppsManagerPresented = true
-                } label: {
-                    Image(systemName: "app.badge.checkmark")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.newAppDedicatedTooltip)
-
-                Button {
-                    store.isGlobalSettingsPresented = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 26)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.globalSettingsTooltip)
-            }
-            .padding(.vertical, 10)
-        }
-        .frame(width: 64)
-        .background(SidebarVibrancyBackground())
-    }
-
-    @ViewBuilder
-    private var sidebarUpdateStatusControl: some View {
+    var body: some View {
         switch updater.state {
         case .available(let info):
             Button {
@@ -479,10 +556,16 @@ struct MainWorkspaceView: View {
             .help(L10n.updateAvailableBanner(info.version))
 
         case .checking, .downloading, .installing:
-            ProgressView()
-                .controlSize(.small)
-                .scaleEffect(0.75)
-                .help(L10n.updateProcessing)
+            if allowSpinner {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.75)
+                    .help(L10n.updateProcessing)
+            } else {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
 
         default:
             Button {
@@ -498,17 +581,24 @@ struct MainWorkspaceView: View {
     }
 }
 
-// MARK: - Isolated Sidebar Row & Compact Rail Cell Views (Scoped Observation per Account)
+// MARK: - Isolated Sidebar Row & Compact Rail Cell Views (Scoped Observation, Zero Structural View Swaps)
 
 private struct SidebarAccountRowView: View {
     let instance: WebAppInstance
     let shortcutIndex: Int?
+    let isActive: Bool
     let showAccountLabel: Bool
     let isSplitSecondary: Bool
+    private let store = WorkspaceStore.shared
     private let sessionManager = WebSessionManager.shared
 
     var body: some View {
         let runtime = sessionManager.runtime(for: instance.id)
+        let hasUnreadCount = runtime.unreadCount > 0
+        let showUnreadDot = !hasUnreadCount && runtime.hasUnreadDot
+        let showSplitIcon = !hasUnreadCount && !showUnreadDot && isSplitSecondary
+        let showHibernatedIcon = !hasUnreadCount && !showUnreadDot && !showSplitIcon && runtime.isHibernated
+        let showShortcutHint = !hasUnreadCount && !showUnreadDot && !showSplitIcon && !showHibernatedIcon && (shortcutIndex ?? 99) < 9
 
         HStack(spacing: 10) {
             AppInstanceAvatarView(instance: instance, size: 28, showBadgePill: true)
@@ -517,14 +607,15 @@ private struct SidebarAccountRowView: View {
             VStack(alignment: .leading, spacing: 1.5) {
                 HStack(spacing: 4) {
                     Text(instance.name)
-                        .font(.body.weight(.medium))
+                        .font(.body.weight(isActive ? .semibold : .medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    if instance.notificationsMuted {
-                        Image(systemName: "bell.slash.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.secondary)
-                    }
+                    Image(systemName: "bell.slash.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .opacity(instance.notificationsMuted ? 1 : 0.0001)
+                        .frame(width: instance.notificationsMuted ? nil : 0)
                 }
 
                 if showAccountLabel {
@@ -542,34 +633,52 @@ private struct SidebarAccountRowView: View {
 
             Spacer(minLength: 4)
 
-            if runtime.unreadCount > 0 {
-                Text(runtime.unreadCount > 99 ? "99+" : "\(runtime.unreadCount)")
+            // Fixed trailing indicator stack: uses 0.0001 alpha (rounds to 0/255) instead of 0
+            // so SwiftUI's DisplayList never culls/re-adds _NSGraphicsView subviews on badge updates.
+            ZStack(alignment: .trailing) {
+                Text(runtime.unreadCount > 99 ? "99+" : "\(max(1, runtime.unreadCount))")
                     .font(.caption2.weight(.bold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(Color.red))
-            } else if runtime.hasUnreadDot {
+                    .opacity(hasUnreadCount ? 1 : 0.0001)
+
                 Circle()
                     .fill(Color.red)
                     .frame(width: 8, height: 8)
-            } else if isSplitSecondary {
+                    .opacity(showUnreadDot ? 1 : 0.0001)
+
                 Image(systemName: "rectangle.split.2x1.fill")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-            } else if runtime.isHibernated {
+                    .opacity(showSplitIcon ? 1 : 0.0001)
+
                 Image(systemName: "moon.zzz")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-            } else if let idx = shortcutIndex, idx < 9 {
-                Text("⌘\(idx + 1)")
+                    .opacity(showHibernatedIcon ? 1 : 0.0001)
+
+                Text(shortcutIndex.map { $0 < 9 ? "⌘\($0 + 1)" : "" } ?? "")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
+                    .opacity(showShortcutHint ? 1 : 0.0001)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            SelectionHighlightBackground(
+                isActive: isActive,
+                cornerRadius: 7,
+                activeAlpha: 0.18
+            )
+        )
         .contentShape(Rectangle())
         .help(instance.displayTitle)
+        .onTapGesture {
+            store.selectInstance(instance.id)
+        }
         .contextMenu {
             InstanceAccountContextMenuItems(instance: instance, runtime: runtime)
         }
@@ -587,19 +696,14 @@ private struct CompactAccountIconCellView: View {
     var body: some View {
         let runtime = sessionManager.runtime(for: instance.id)
         let shortcutHint = index < 9 ? " (⌘\(index + 1))" : ""
+        let hasUnreadCount = runtime.unreadCount > 0
+        let showUnreadDot = !hasUnreadCount && runtime.hasUnreadDot
 
         ZStack(alignment: .leading) {
-            if isActive {
-                Capsule()
-                    .fill(Color.accentColor)
-                    .frame(width: 3.5, height: 22)
-                    .offset(x: 2)
-            } else if isSplitSecondary {
-                Capsule()
-                    .fill(Color.blue.opacity(0.65))
-                    .frame(width: 3, height: 14)
-                    .offset(x: 2)
-            }
+            CompactActiveIndicatorView(
+                isActive: isActive,
+                isSplitSecondary: isSplitSecondary
+            )
 
             HStack {
                 Spacer(minLength: 0)
@@ -609,24 +713,27 @@ private struct CompactAccountIconCellView: View {
                         .opacity(runtime.isHibernated ? 0.55 : 1.0)
                         .padding(5)
                         .background(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
+                            SelectionHighlightBackground(
+                                isActive: isActive,
+                                cornerRadius: 11,
+                                activeAlpha: 0.16
+                            )
                         )
 
-                    if runtime.unreadCount > 0 {
-                        Text(runtime.unreadCount > 99 ? "99+" : "\(runtime.unreadCount)")
-                            .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 4.5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.red))
-                            .offset(x: 3, y: -1)
-                    } else if runtime.hasUnreadDot {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 9, height: 9)
-                            .offset(x: 1, y: 0)
-                    }
+                    Text(runtime.unreadCount > 99 ? "99+" : "\(max(1, runtime.unreadCount))")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.red))
+                        .offset(x: 3, y: -1)
+                        .opacity(hasUnreadCount ? 1 : 0.0001)
+
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 9, height: 9)
+                        .offset(x: 1, y: 0)
+                        .opacity(showUnreadDot ? 1 : 0.0001)
                 }
 
                 Spacer(minLength: 0)
@@ -741,17 +848,95 @@ private struct InstanceAccountContextMenuItems: View {
     }
 }
 
+// MARK: - Isolated Runtime Subtitle & Toolbar Subviews (Prevents Rebuilding Detail Tree on URL/Nav Changes)
+
+private struct ActiveRuntimeSubtitleModifier: ViewModifier {
+    let instance: WebAppInstance
+    private let sessionManager = WebSessionManager.shared
+
+    func body(content: Content) -> some View {
+        let runtime = sessionManager.runtime(for: instance.id)
+        content
+            .navigationTitle(instance.displayTitle)
+            .navigationSubtitle(runtime.currentURL?.host ?? instance.baseURL.host ?? "")
+    }
+}
+
+private struct ToolbarHistoryButtonsView: View {
+    let instanceID: UUID
+    private let sessionManager = WebSessionManager.shared
+
+    var body: some View {
+        let runtime = sessionManager.runtime(for: instanceID)
+        HStack(spacing: 2) {
+            Button {
+                sessionManager.goBack(instanceID: instanceID)
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .disabled(!runtime.canGoBack)
+            .help(L10n.goBackTooltip)
+
+            Button {
+                sessionManager.goForward(instanceID: instanceID)
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .disabled(!runtime.canGoForward)
+            .help(L10n.goForwardTooltip)
+        }
+    }
+}
+
+private struct ToolbarExternalBrowserButtonView: View {
+    let active: WebAppInstance
+    private let sessionManager = WebSessionManager.shared
+
+    var body: some View {
+        let currentURL = sessionManager.runtime(for: active.id).currentURL
+        Button {
+            guard let url = currentURL else { return }
+            LinkRouter.openInExternalBrowser(
+                url,
+                preferredBrowserBundleID: active.preferredExternalBrowserBundleID
+            )
+        } label: {
+            Image(systemName: "safari")
+        }
+        .disabled(currentURL == nil)
+        .help(L10n.openCurrentInExternalBrowserTooltip)
+    }
+}
+
+private struct ToolbarDownloadsButtonView: View {
+    @ObservedObject var store = WorkspaceStore.shared
+    private let downloadStore = DownloadStore.shared
+
+    var body: some View {
+        Button {
+            store.isDownloadsPopoverShown.toggle()
+        } label: {
+            Image(systemName: downloadStore.hasDownloads ? "arrow.down.circle.fill" : "arrow.down.circle")
+                .foregroundStyle(downloadStore.hasDownloads ? Color.blue : Color.secondary)
+        }
+        .disabled(!downloadStore.hasDownloads)
+        .popover(isPresented: $store.isDownloadsPopoverShown) {
+            DownloadsPopoverView()
+        }
+        .help(L10n.downloadsTooltip)
+    }
+}
+
 // MARK: - Detail Column & Unified macOS Toolbar
 
 private struct WorkspaceDetailPaneView: View {
     @ObservedObject var store = WorkspaceStore.shared
     @ObservedObject var updater = UpdateCheckerService.shared
     private let sessionManager = WebSessionManager.shared
-    private let downloadStore = DownloadStore.shared
+    private let layout = WorkspaceLayoutModel.shared
 
     var body: some View {
         if let active = store.activeInstance {
-            let runtime = sessionManager.runtime(for: active.id)
             VStack(spacing: 0) {
                 if store.isFindBarVisible {
                     findInPageBar
@@ -760,11 +945,10 @@ private struct WorkspaceDetailPaneView: View {
 
                 mainContentArea(activeInstance: active)
             }
-            .navigationTitle(active.displayTitle)
-            .navigationSubtitle(runtime.currentURL?.host ?? active.baseURL.host ?? "")
-            .toolbar {
+            .modifier(ActiveRuntimeSubtitleModifier(instance: active))
+            .toolbar(id: "webbox.main.toolbar") {
                 if !store.isStandaloneMode || store.showStandaloneToolbar {
-                    unifiedToolbarContent(for: active, runtime: runtime)
+                    unifiedToolbarContent(for: active)
                 }
             }
         } else {
@@ -774,12 +958,15 @@ private struct WorkspaceDetailPaneView: View {
     }
 
     @ToolbarContentBuilder
-    private func unifiedToolbarContent(for active: WebAppInstance, runtime: InstanceRuntimeModel) -> some ToolbarContent {
-        let effectiveLinkMode = store.effectiveLinkRoutingMode(for: active)
-        let openTabsCount = store.visibleInAppTabs.count
+    private func unifiedToolbarContent(for active: WebAppInstance) -> some CustomizableToolbarContent {
+        navigationToolbarCluster(for: active)
+        primaryActionToolbarCluster(for: active)
+    }
 
-        // Left / Navigation Cluster
-        ToolbarItemGroup(placement: .navigation) {
+    @ToolbarContentBuilder
+    private func navigationToolbarCluster(for active: WebAppInstance) -> some CustomizableToolbarContent {
+        // Left / Navigation Cluster (Stable explicit IDs prevent AppKit NSToolbarItemViewer churn)
+        ToolbarItem(id: "nav.sidebarToggle", placement: .navigation) {
             if !store.isStandaloneMode {
                 Button {
                     store.toggleSidebarCompactMode()
@@ -788,51 +975,46 @@ private struct WorkspaceDetailPaneView: View {
                         ? "arrow.right.to.line.compact"
                         : "sidebar.squares.leading")
                 }
-                .help(
-                    store.preferences.isSidebarCompact && store.preferences.isSidebarVisible
-                        ? L10n.sidebarExpandTooltip
-                        : L10n.sidebarCollapseTooltip
-                )
+                .help(L10n.sidebarCollapseTooltip)
             }
+        }
 
-            Button {
-                sessionManager.goBack(instanceID: active.id)
-            } label: {
-                Image(systemName: "chevron.left")
-            }
-            .disabled(!runtime.canGoBack)
-            .help(L10n.goBackTooltip)
+        ToolbarItem(id: "nav.history", placement: .navigation) {
+            ToolbarHistoryButtonsView(instanceID: active.id)
+        }
 
-            Button {
-                sessionManager.goForward(instanceID: active.id)
-            } label: {
-                Image(systemName: "chevron.right")
-            }
-            .disabled(!runtime.canGoForward)
-            .help(L10n.goForwardTooltip)
-
+        ToolbarItem(id: "nav.reload", placement: .navigation) {
             Button {
                 sessionManager.reload(instanceID: active.id)
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
             .help(L10n.reloadWithCacheTip)
+        }
 
+        ToolbarItem(id: "nav.home", placement: .navigation) {
             Button {
                 sessionManager.goHome(instanceID: active.id)
             } label: {
                 Image(systemName: "house")
             }
             .help(L10n.homeTooltip)
+        }
 
-            // Quick Account Switcher right in the toolbar when Left Sidebar is completely hidden!
+        ToolbarItem(id: "nav.quickSwitch", placement: .navigation) {
             if !store.isStandaloneMode && !store.preferences.isSidebarVisible {
                 QuickSwitchAccountToolbarMenu(active: active)
             }
         }
+    }
+
+    @ToolbarContentBuilder
+    private func primaryActionToolbarCluster(for active: WebAppInstance) -> some CustomizableToolbarContent {
+        let effectiveLinkMode = store.effectiveLinkRoutingMode(for: active)
+        let openTabsCount = store.visibleInAppTabs.count
 
         // Right / Primary Action Cluster
-        ToolbarItemGroup(placement: .primaryAction) {
+        ToolbarItem(id: "action.update", placement: .primaryAction) {
             if let updateInfo = updater.availableUpdateInfo {
                 Button {
                     updater.showUpdatePromptDialog = true
@@ -842,17 +1024,20 @@ private struct WorkspaceDetailPaneView: View {
                 .tint(.green)
                 .help(L10n.updateAvailableTooltip)
             }
+        }
 
+        ToolbarItem(id: "action.addAccount", placement: .primaryAction) {
             if !store.isStandaloneMode {
                 Button {
                     store.addAnotherAccount(basedOn: active)
                 } label: {
                     Label(L10n.addAnotherAccount(of: active.name), systemImage: "person.badge.plus")
                 }
-                .help(L10n.createAccountTooltip(active.name))
+                .help(L10n.menuCloneAccount)
             }
+        }
 
-            // Smart Link Routing Mode Menu
+        ToolbarItem(id: "action.linkMode", placement: .primaryAction) {
             Menu {
                 Section(L10n.linkModeForAccount(active.displayTitle)) {
                     ForEach(LinkRoutingMode.allCases) { mode in
@@ -889,8 +1074,9 @@ private struct WorkspaceDetailPaneView: View {
                     .labelStyle(.titleAndIcon)
             }
             .help(L10n.linkModeHelp)
+        }
 
-            // Built-in Browser Toggle
+        ToolbarItem(id: "action.inAppBrowser", placement: .primaryAction) {
             Button {
                 if openTabsCount == 0 {
                     if let url = URL(string: "https://www.google.com") {
@@ -902,15 +1088,13 @@ private struct WorkspaceDetailPaneView: View {
             } label: {
                 HStack(spacing: 3) {
                     Image(systemName: store.isInAppBrowserVisible ? "globe.badge.chevron.backward" : "globe")
-                    if openTabsCount > 0 {
-                        Text("\(openTabsCount)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
-                    }
+                    ToolbarTabCountLabelView(count: openTabsCount)
                 }
             }
             .help(L10n.toggleInAppBrowserTooltip)
+        }
 
-            // Side-by-Side 2 Accounts Split Menu
+        ToolbarItem(id: "action.splitScreen", placement: .primaryAction) {
             if !store.isStandaloneMode && store.instances.count > 1 {
                 Menu {
                     if store.secondarySplitInstanceID != nil {
@@ -920,14 +1104,16 @@ private struct WorkspaceDetailPaneView: View {
                         Divider()
                     }
                     Section(L10n.openSecondAccountSideBySide) {
-                        ForEach(store.instances.filter { $0.id != active.id }) { candidate in
-                            Button {
-                                store.secondarySplitInstanceID = candidate.id
-                            } label: {
-                                HStack {
-                                    Text(candidate.displayTitle)
-                                    if store.secondarySplitInstanceID == candidate.id {
-                                        Image(systemName: "checkmark")
+                        ForEach(store.instances) { candidate in
+                            if candidate.id != active.id {
+                                Button {
+                                    store.secondarySplitInstanceID = candidate.id
+                                } label: {
+                                    HStack {
+                                        Text(candidate.displayTitle)
+                                        if store.secondarySplitInstanceID == candidate.id {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
                                 }
                             }
@@ -938,35 +1124,17 @@ private struct WorkspaceDetailPaneView: View {
                 }
                 .help(L10n.splitScreenTooltip)
             }
+        }
 
-            // Downloads Popover (Observes only Bool presence; DownloadsPopoverView observes item progress)
-            if downloadStore.hasDownloads {
-                Button {
-                    store.isDownloadsPopoverShown.toggle()
-                } label: {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .foregroundStyle(.blue)
-                }
-                .popover(isPresented: $store.isDownloadsPopoverShown) {
-                    DownloadsPopoverView()
-                }
-                .help(L10n.downloadsTooltip)
-            }
+        ToolbarItem(id: "action.downloads", placement: .primaryAction) {
+            ToolbarDownloadsButtonView()
+        }
 
-            // Open Current URL in External Browser
-            if let currentURL = runtime.currentURL {
-                Button {
-                    LinkRouter.openInExternalBrowser(
-                        currentURL,
-                        preferredBrowserBundleID: active.preferredExternalBrowserBundleID
-                    )
-                } label: {
-                    Image(systemName: "safari")
-                }
-                .help(L10n.openCurrentInExternalBrowserTooltip)
-            }
+        ToolbarItem(id: "action.externalBrowser", placement: .primaryAction) {
+            ToolbarExternalBrowserButtonView(active: active)
+        }
 
-            // Account Settings
+        ToolbarItem(id: "action.accountSettings", placement: .primaryAction) {
             Button {
                 store.editingInstance = active
             } label: {
@@ -976,62 +1144,18 @@ private struct WorkspaceDetailPaneView: View {
         }
     }
 
-    // MARK: - Main Content Area (Handles Single / Split-Account / In-App Browser Split or Full)
+    // MARK: - Main Content Area (Pure AppKit Split Host — Zero Reparenting / _NSGraphicsView Churn)
 
     @ViewBuilder
     private func mainContentArea(activeInstance: WebAppInstance) -> some View {
-        if store.isInAppBrowserVisible && store.preferences.inAppBrowserLayout == .fullOverlay {
-            InAppBrowserPaneView()
-        } else {
-            HSplitView {
-                // Primary Active Account WebView
-                InstanceWebPaneView(instance: activeInstance)
-                    .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-
-                // Optional Second Account Split-Screen (e.g., Zalo #1 + Zalo #2 side-by-side!)
-                if let secondAccount = store.secondarySplitInstance {
-                    VStack(spacing: 0) {
-                        HStack(spacing: 8) {
-                            AppInstanceAvatarView(instance: secondAccount, size: 20, showBadgePill: false)
-                            Text(secondAccount.displayTitle)
-                                .font(.caption.weight(.semibold))
-                            Spacer()
-                            Button {
-                                sessionManager.reload(instanceID: secondAccount.id)
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                            .help(L10n.reloadPaneTooltip)
-
-                            Button {
-                                store.secondarySplitInstanceID = nil
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(L10n.closeSplitScreenTooltip)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(.bar)
-
-                        Divider()
-
-                        InstanceWebPaneView(instance: secondAccount)
-                    }
-                    .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
-                }
-
-                // Optional Built-in Browser Split Pane (Read message links right next to chat!)
-                if store.isInAppBrowserVisible && store.preferences.inAppBrowserLayout == .splitRight {
-                    InAppBrowserPaneView()
-                        .frame(minWidth: 380, idealWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
-                }
+        WorkspaceSplitContentView(
+            isInAppVisible: store.isInAppBrowserVisible,
+            layoutMode: store.preferences.inAppBrowserLayout,
+            inAppSplitWidth: layout.inAppBrowserSplitWidth,
+            onSplitWidthChanged: { newWidth in
+                layout.inAppBrowserSplitWidth = newWidth
             }
-        }
+        )
     }
 
     // MARK: - Find in Page Bar
@@ -1125,12 +1249,11 @@ private struct QuickSwitchAccountToolbarMenu: View {
         } label: {
             ZStack(alignment: .topTrailing) {
                 AppInstanceAvatarView(instance: active, size: 20, showBadgePill: false)
-                if backgroundHasUnread {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 7, height: 7)
-                        .offset(x: 3, y: -2)
-                }
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 7, height: 7)
+                    .offset(x: 3, y: -2)
+                    .opacity(backgroundHasUnread ? 1 : 0)
             }
         }
         .help(L10n.quickSwitchWhenHidden)
@@ -1430,5 +1553,348 @@ struct GitHubUpdateOverlayCard: View {
                     .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.8)
             )
         }
+    }
+}
+
+// MARK: - Zero-Churn AppKit Helpers (Toolbar Tab Counter + Split Content Container)
+
+private struct ToolbarTabCountLabelView: NSViewRepresentable {
+    let count: Int
+
+    func makeNSView(context: Context) -> ToolbarTabCountNSView {
+        let view = ToolbarTabCountNSView()
+        view.update(count: count)
+        return view
+    }
+
+    func updateNSView(_ nsView: ToolbarTabCountNSView, context: Context) {
+        nsView.update(count: count)
+    }
+}
+
+private final class ToolbarTabCountNSView: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private var lastCount: Int = -1
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        label.textColor = .labelColor
+        label.alignment = .center
+        label.isEditable = false
+        label.isSelectable = false
+        label.drawsBackground = false
+        label.isBezeled = false
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        if lastCount <= 0 {
+            return NSSize(width: 0, height: 14)
+        }
+        let s = label.intrinsicContentSize
+        return NSSize(width: ceil(s.width) + 2, height: 14)
+    }
+
+    func update(count: Int) {
+        guard lastCount != count else { return }
+        lastCount = count
+        if count > 0 {
+            label.stringValue = "\(count)"
+            label.isHidden = false
+        } else {
+            label.stringValue = ""
+            label.isHidden = true
+        }
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        label.frame = bounds
+    }
+}
+
+private struct WorkspaceAccountsAreaView: View {
+    @ObservedObject var store = WorkspaceStore.shared
+    private let sessionManager = WebSessionManager.shared
+    private let layout = WorkspaceLayoutModel.shared
+
+    var body: some View {
+        if let activeInstance = store.activeInstance {
+            let secondAccount = store.secondarySplitInstance
+            GeometryReader { geo in
+                let availableWidth = max(1, geo.size.width)
+                let hasSplit = secondAccount != nil
+                let primaryWidth: CGFloat = {
+                    guard hasSplit else { return availableWidth }
+                    let usable = max(1, availableWidth - 1)
+                    let desired = usable * layout.secondarySplitFraction
+                    return min(max(300, desired), max(300, usable - 300))
+                }()
+                let secondaryWidth: CGFloat = hasSplit ? max(0, availableWidth - primaryWidth - 1) : 0
+
+                HStack(spacing: 0) {
+                    InstanceWebPaneView(instance: activeInstance)
+                        .frame(width: primaryWidth)
+                        .frame(maxHeight: .infinity)
+
+                    if let secondAccount {
+                        Divider()
+                            .overlay(
+                                Color.clear
+                                    .frame(width: 6)
+                                    .contentShape(Rectangle())
+                                    .onHover { hovering in
+                                        if hovering {
+                                            NSCursor.resizeLeftRight.push()
+                                        } else {
+                                            NSCursor.pop()
+                                        }
+                                    }
+                                    .gesture(
+                                        DragGesture(minimumDistance: 1)
+                                            .onChanged { value in
+                                                let usable = max(1, availableWidth - 1)
+                                                if layout.secondaryDragStartFraction == nil {
+                                                    layout.secondaryDragStartFraction = layout.secondarySplitFraction
+                                                }
+                                                let base = layout.secondaryDragStartFraction ?? 0.5
+                                                let next = base + (value.translation.width / usable)
+                                                layout.secondarySplitFraction = min(0.75, max(0.25, next))
+                                            }
+                                            .onEnded { _ in
+                                                layout.secondaryDragStartFraction = nil
+                                            }
+                                    )
+                            )
+
+                        VStack(spacing: 0) {
+                            HStack(spacing: 8) {
+                                AppInstanceAvatarView(instance: secondAccount, size: 20, showBadgePill: false)
+                                Text(secondAccount.displayTitle)
+                                    .font(.caption.weight(.semibold))
+                                Spacer()
+                                Button {
+                                    sessionManager.reload(instanceID: secondAccount.id)
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.borderless)
+                                .help(L10n.reloadPaneTooltip)
+
+                                Button {
+                                    store.secondarySplitInstanceID = nil
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(L10n.closeSplitScreenTooltip)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(.bar)
+
+                            Divider()
+
+                            InstanceWebPaneView(instance: secondAccount)
+                        }
+                        .frame(width: secondaryWidth)
+                        .frame(maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct WorkspaceSplitContentView: NSViewRepresentable {
+    let isInAppVisible: Bool
+    let layoutMode: InAppBrowserLayoutMode
+    let inAppSplitWidth: CGFloat
+    let onSplitWidthChanged: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> WorkspaceSplitContentNSView {
+        let container = WorkspaceSplitContentNSView()
+        container.onSplitWidthChanged = onSplitWidthChanged
+        container.update(
+            isInAppVisible: isInAppVisible,
+            layoutMode: layoutMode,
+            inAppSplitWidth: inAppSplitWidth
+        )
+        return container
+    }
+
+    func updateNSView(_ nsView: WorkspaceSplitContentNSView, context: Context) {
+        nsView.onSplitWidthChanged = onSplitWidthChanged
+        nsView.update(
+            isInAppVisible: isInAppVisible,
+            layoutMode: layoutMode,
+            inAppSplitWidth: inAppSplitWidth
+        )
+    }
+}
+
+private final class WorkspaceSplitDividerNSView: NSView {
+    var onDragDelta: ((CGFloat) -> Void)?
+    var onDragStart: (() -> Void)?
+    var onDragEnd: (() -> Void)?
+
+    private let lineLayer = CALayer()
+    private var dragStartScreenX: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        lineLayer.backgroundColor = NSColor.separatorColor.cgColor
+        layer?.addSublayer(lineLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        lineLayer.frame = CGRect(x: floor(bounds.width / 2.0), y: 0, width: 1, height: bounds.height)
+        CATransaction.commit()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStartScreenX = NSEvent.mouseLocation.x
+        onDragStart?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let delta = NSEvent.mouseLocation.x - dragStartScreenX
+        onDragDelta?(delta)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onDragEnd?()
+    }
+}
+
+private final class WorkspaceSplitContentNSView: NSView {
+    var onSplitWidthChanged: ((CGFloat) -> Void)?
+
+    private let accountsHost: NSHostingView<WorkspaceAccountsAreaView>
+    private let dividerView = WorkspaceSplitDividerNSView()
+    private let inAppHost: NSHostingView<InAppBrowserPaneView>
+
+    private var isInAppVisible: Bool = false
+    private var layoutMode: InAppBrowserLayoutMode = .splitRight
+    private var splitWidth: CGFloat = 460
+    private var dragStartWidth: CGFloat = 460
+
+    override init(frame frameRect: NSRect) {
+        self.accountsHost = NSHostingView(rootView: WorkspaceAccountsAreaView())
+        self.inAppHost = NSHostingView(rootView: InAppBrowserPaneView())
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        accountsHost.translatesAutoresizingMaskIntoConstraints = true
+        addSubview(accountsHost)
+
+        dividerView.translatesAutoresizingMaskIntoConstraints = true
+        dividerView.isHidden = true
+        dividerView.onDragStart = { [weak self] in
+            guard let self else { return }
+            self.dragStartWidth = self.clampedSplitWidth(for: self.bounds.width)
+        }
+        dividerView.onDragDelta = { [weak self] dx in
+            guard let self else { return }
+            let maxAllowed = max(320, self.bounds.width - 360)
+            let updated = min(maxAllowed, max(320, self.dragStartWidth - dx))
+            self.splitWidth = updated
+            self.needsLayout = true
+            self.onSplitWidthChanged?(updated)
+        }
+        addSubview(dividerView)
+
+        inAppHost.translatesAutoresizingMaskIntoConstraints = true
+        inAppHost.frame = NSRect(x: 0, y: 0, width: 460, height: 600)
+        inAppHost.isHidden = true
+        addSubview(inAppHost)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+
+    func update(
+        isInAppVisible: Bool,
+        layoutMode: InAppBrowserLayoutMode,
+        inAppSplitWidth: CGFloat
+    ) {
+        let changed = self.isInAppVisible != isInAppVisible
+            || self.layoutMode != layoutMode
+            || abs(self.splitWidth - inAppSplitWidth) > 0.5
+        guard changed else { return }
+        self.isInAppVisible = isInAppVisible
+        self.layoutMode = layoutMode
+        self.splitWidth = inAppSplitWidth
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    private func clampedSplitWidth(for totalWidth: CGFloat) -> CGFloat {
+        let maxAllowed = max(320, totalWidth - 360)
+        return min(maxAllowed, max(320, splitWidth))
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        guard w >= 1 && h >= 1 else { return }
+
+        if !isInAppVisible {
+            if accountsHost.isHidden { accountsHost.isHidden = false }
+            let fullRect = NSRect(x: 0, y: 0, width: w, height: h)
+            if accountsHost.frame != fullRect { accountsHost.frame = fullRect }
+            if !dividerView.isHidden { dividerView.isHidden = true }
+            if !inAppHost.isHidden { inAppHost.isHidden = true }
+            return
+        }
+
+        if layoutMode == .fullOverlay {
+            if !accountsHost.isHidden { accountsHost.isHidden = true }
+            if !dividerView.isHidden { dividerView.isHidden = true }
+            if inAppHost.isHidden { inAppHost.isHidden = false }
+            let fullRect = NSRect(x: 0, y: 0, width: w, height: h)
+            if inAppHost.frame != fullRect { inAppHost.frame = fullRect }
+            return
+        }
+
+        let inAppW = clampedSplitWidth(for: w)
+        let accountsW = max(0, w - inAppW - 1)
+        let accountsRect = NSRect(x: 0, y: 0, width: accountsW, height: h)
+        let dividerRect = NSRect(x: accountsW - 3, y: 0, width: 7, height: h)
+        let inAppRect = NSRect(x: accountsW + 1, y: 0, width: inAppW, height: h)
+
+        if accountsHost.isHidden { accountsHost.isHidden = false }
+        if accountsHost.frame != accountsRect { accountsHost.frame = accountsRect }
+
+        if dividerView.isHidden { dividerView.isHidden = false }
+        if dividerView.frame != dividerRect { dividerView.frame = dividerRect }
+
+        if inAppHost.isHidden { inAppHost.isHidden = false }
+        if inAppHost.frame != inAppRect { inAppHost.frame = inAppRect }
     }
 }
