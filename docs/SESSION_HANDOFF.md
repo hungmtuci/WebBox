@@ -1,24 +1,38 @@
 # WebBox — Session Handoff
 
-- **Updated:** 2026-12-02 15:02 +07:00
+- **Updated:** 2026-12-10 10:33 +07:00
 - **Machine:** `hunglx` (iMac, macOS 27.2.1 build 26B131, arm64, Swift 6.4.2 CLT)
-- **Branch / Version:** `main`, v1.0.10 (Build 11), installed at `/Applications/WebBox.app` (Universal Binary `arm64 + x86_64`, live PID `40076`)
+- **Branch / Version:** `main`, v1.0.11 (Build 12), installed at `/Applications/WebBox.app` (Universal Binary `x86_64 + arm64`, live PID `50091`)
 - **Remotes:** Forgejo `origin` (`git@git.spmph.edu.vn:apps/webbox.git`) and GitHub `github` (`git@github.com:hungmtuci/WebBox.git`)
 
-## Completed Work (`docs/WORK_ORDER_2026-12-02_memory-leak.md` + v1.0.10 Hotfix)
+## Completed Work
 
-1. **W1 (`54317e5`) — `fix(ui): eliminate AppKit subview churn causing KVO dependency leak`**
-   - Replaced dynamic `NavigationSplitView` / `List` / `HSplitView` / `.opacity(0)` / `.frame(width: 0)` subview teardown with persistent AppKit hosts (`PersistentHostingContainer`, `WorkspaceSplitContentNSView`), CALayer-backed `NativeProgressBarView` / `SelectionHighlightBackground` / `CompactActiveIndicatorView`, pooled AppKit tab pills (`PooledInAppTabStripNSView`), bounded in-app `InAppTabWebController` pool (up to 2 per `profileID`), and isolated toolbar items.
-   - Measured 3-phase + idle KVO benchmark: baseline v1.0.8 `+2,102` → after W1 **`+435`** (< 500 Accept).
+### 4. T1 Stuck-Toast Fix (`docs/WORK_ORDER_2026-12-10_stuck-toast.md`) — v1.0.11 (Build 12)
+- **Root cause (reproduced 5/5 under LaunchServices, proven via stack trace & 5/5 A/B test):**
+  - `WorkspaceStore.showToast` / `dismissToast` mutated `@Published var activeToast` inside `withAnimation(.spring / .easeOut)`.
+  - Because `WorkspaceStore` is an `ObservableObject` observed by multiple `NSHostingView` `GraphHost`s, `@Published`'s `willSet` invokes `ObservableObjectPublisher.send()` *before* writing the backing storage.
+  - On macOS 27.2.1 (`26B131`) under LaunchServices, enqueueing a mismatched animation transaction inside `objectWillChange.send()` caused `SwiftUICore`'s `GraphHost.asyncTransaction(_:id:mutation:style:mayDeferUpdates:)` to call `GraphHost.flushTransactions()` synchronously *before* `activeToast` updated:
+    1. On `showToast`: `MainWorkspaceView.body` evaluated synchronously with `activeToast == nil`; the `.spring` transaction remained pending.
+    2. After 2.8 s on auto-dismiss (`withAnimation(.easeOut) { activeToast = nil }`): `GraphHost.flushTransactions()` flushed the stale `.spring` transaction while `activeToast` still held the toast (`ToastView.onAppear` mounted at T=2.8 s), then wrote `nil` without flushing `.easeOut`.
+    3. Result: `store.activeToast == nil`, yet `AXStaticText` remained mounted in the view hierarchy and Accessibility tree indefinitely until an unrelated `WorkspaceStore` `@Published` mutation occurred.
+- **Architectural decision & fix:**
+  - Replaced the SwiftUI `ZStack` animated toast with a dedicated layer-backed AppKit overlay (`ToastOverlayView.swift`: `ToastOverlayCoordinator`, `ToastOverlayHostView`, `ToastOverlayNSView`, `ToastPillContainerView`), consistent with WebBox's AppKit host architecture.
+  - Changed `WorkspaceStore.activeToast` from `@Published` to `private(set)` (zero `MainWorkspaceView.body` invalidation / zero SwiftUI `withAnimation` calls anywhere in the repo).
+  - Replaced `Task` dismissal with an ID-guarded `DispatchWorkItem` timer + `dismissToast(id:)` so stale timers can never dismiss newer toasts; every toast (plain and download-reveal) supports click-to-dismiss, and hidden overlays clear label strings and return `nil` from `hitTest(_:)`.
+- **Verified (Release Universal Binary, LaunchServices + live `/Applications/WebBox.app`):**
+  - Hit-test regression (v1.0.10 guardrail): 36/36 idle points (`badHits=0`), center `WebBoxWKWebView` unblocked while toast visible, pill clickable (`ToastPillContainerView`).
+  - All 5 toast types within `duration ± 0.5 s`: copy image `2.81 s`, zoom `2.80 s`, hibernate `2.82 s`, export `.app` `2.81 s`, download reveal `7.53 s` (expected `7.5 ± 0.5 s`).
+  - Replacement + stale `dismissToast(id:)` guard: `aGone=true`, `bAliveAt3.30s=true`, dismissed at `2.82 s`.
+  - Unfocused (switched to Finder): appeared & dismissed in `2.89 s`, stayed absent on refocus.
+  - Account switch mid-toast: remained visible during switch, dismissed in `2.82 s`.
+  - 20 consecutive full toast cycles: **20/20 PASS** (`[2.80 s, 2.89 s]`).
+  - Live `cua-driver` verification on `/Applications/WebBox.app` v1.0.11 (`pid 50091`) + click-to-dismiss on plain & download `×` button: **0 AX matches** after dismissal; screenshots visually verified.
+  - 60 s idle CPU on live v1.0.11 (`pid 50091`): **`0.117%`** (`cputime_delta=0.070 s / 60.02 s`, ≤ `0.5%` bar), **`SAMPLE_DISPLAYLINK_HITS=0`**.
 
-2. **W2 (`af14de7`) — `chore(idle): guard hidden spinners, verify idle CPU, bump WebBox to 1.0.9`**
-   - Measured 60s idle CPU (`0` `CVDisplayLink`/`CADisplayLink` hits): visible **`0.150%`**, minimized **`0.033%`**, hidden **`0.017%`**.
+### Earlier Milestones (v1.0.9 – v1.0.10)
+1. **W1 (`54317e5`)** — Eliminated AppKit subview churn KVO leak (`+2,102` → `+435`).
+2. **W2 (`af14de7`, v1.0.9)** — Guarded hidden spinners; verified 60 s idle CPU (`0.150%` visible, `0` display links).
+3. **Hotfix (`c0ad7a3`, v1.0.10)** — `HideableHostingView` + off-screen parking so hidden `NSHostingView`s never intercept `WKWebView` clicks or drags.
 
-3. **Hotfix v1.0.10 (Build 11) — `fix(ui): prevent hidden NSHostingView overlays from intercepting WebView clicks and drops`**
-   - **Root cause found via live AppKit `hitTest(_:)` & drag-target scan:** On macOS 27, `SwiftUI.NSHostingView.hitTest(_:)` ignores `self.isHidden`, so hidden `inAppHost` (`460×600` inside `WorkspaceSplitContentNSView`, added on top of `accountsHost`) intercepted every click and drag event across `x = 66..525` of the active `WKWebView` (blocking Zalo contact selection and file attachments), while hidden `ExpandedSidebarColumnView`'s `_PlatformDraggingDestinationView`s remained over `x = 8..228`.
-   - **Fix:** Added `HideableHostingView<Content>` (returns `nil` from `hitTest(_:)` when `isHidden`), explicit hidden-subview filtering in `WorkspaceSplitContentNSView.hitTest(_:)` and `WebHostWrapperNSView.hitTest(_:)`, and parked hidden `NSHostingView`s off-screen (`x = -10_000, y = -10_000`, retaining non-zero size so SwiftUI never tears down subviews).
-   - **Verified on release build:**
-     - `hitTest(_:)` across 36/36 points (`x = 66..700`, `y = 120..500`): **`BAD_WEBVIEW_HITS=0`** — 100% hit `WebBoxWKWebView`.
-     - Zero drag-destination overlap (`_PlatformDraggingDestinationView` parked at `x = -9992`, `hiddenOrHasHiddenAncestor = 1`; only `WebBoxWKWebView` active at `x = 65..820`).
-     - Warm KVO toggle test (50× sidebar compact toggle + 50× account switch): **`WARM_T0 KVO=2756 → WARM_T1 KVO=2756 (delta=+0), BAD_HITS=0`**.
-   - Built Universal Binary (`x86_64 arm64`) via `./build_webbox.sh` and deployed to `/Applications/WebBox.app` (PID `40076`).
+## Next Steps
+- Await owner / Claude independent verification on live `/Applications/WebBox.app` v1.0.11 before tagging or publishing a GitHub Release.

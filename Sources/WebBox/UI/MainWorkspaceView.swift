@@ -106,16 +106,10 @@ struct MainWorkspaceView: View {
                     .zIndex(25)
             }
 
-            // Native macOS Floating Toast Banner (Interactive click-to-reveal-in-Finder for completed downloads!)
-            if let toast = store.activeToast {
-                VStack {
-                    Spacer()
-                    toastBannerView(for: toast)
-                        .padding(.bottom, 18)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Dedicated AppKit Floating Toast Overlay (zero SwiftUI transaction / hit-test interference)
+            ToastOverlayHostView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .zIndex(30)
-            }
         }
         .sheet(isPresented: $store.isCatalogPresented) {
             CatalogSheetView()
@@ -161,95 +155,6 @@ struct MainWorkspaceView: View {
                             }
                     )
             )
-    }
-
-    // MARK: - Interactive Toast Banner (Click Download Notification -> Reveal in Finder)
-
-    @ViewBuilder
-    private func toastBannerView(for toast: WorkspaceToast) -> some View {
-        if let revealURL = toast.revealFileURL {
-            HStack(spacing: 10) {
-                Button {
-                    store.revealFileInFinder(revealURL)
-                    store.dismissToast()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(.green)
-
-                        VStack(alignment: .leading, spacing: 1.5) {
-                            Text(toast.message)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Text(L10n.revealInFinderBannerHint)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: 420, alignment: .leading)
-
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder.fill")
-                            Text(L10n.revealInFinder)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(Color.accentColor.opacity(0.14))
-                        )
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(L10n.toastRevealTooltip)
-
-                Button {
-                    store.dismissToast()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.toastDismiss)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(
-                Capsule()
-                    .fill(.regularMaterial)
-                    .shadow(color: .black.opacity(0.22), radius: 12, y: 4)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
-            )
-        } else {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                Text(toast.message)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .background(
-                Capsule()
-                    .fill(.regularMaterial)
-                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-            )
-        }
     }
 
 }

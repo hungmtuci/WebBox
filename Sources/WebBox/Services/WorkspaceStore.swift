@@ -75,7 +75,7 @@ final class WorkspaceStore: ObservableObject {
     @Published var isFindBarVisible: Bool = false
     @Published var findQuery: String = ""
     @Published var showStandaloneToolbar: Bool = true
-    @Published var activeToast: WorkspaceToast? = nil
+    private(set) var activeToast: WorkspaceToast? = nil
 
     private let appSupportDir: URL
     private let stateFileURL: URL
@@ -84,7 +84,7 @@ final class WorkspaceStore: ObservableObject {
     private var saveDebounceTask: Task<Void, Never>?
     private var hasPendingSave = false
     private var isLoaded = false
-    private var toastClearTask: Task<Void, Never>?
+    private var toastDismissWorkItem: DispatchWorkItem?
 
     private static let activeInstanceDefaultsKey = "WebBox.activeInstanceID"
     private static let selectedSpaceDefaultsKey = "WebBox.selectedSpaceID"
@@ -889,30 +889,38 @@ final class WorkspaceStore: ObservableObject {
         return appURL
     }
 
-    // MARK: - Toast Helper
+    // MARK: - Toast Helper (AppKit Overlay + ID-Guarded Main-Queue Timer)
 
     func dismissToast() {
-        toastClearTask?.cancel()
-        withAnimation(.easeOut(duration: 0.18)) {
-            activeToast = nil
-        }
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        let previousID = activeToast?.id
+        activeToast = nil
+        ToastOverlayCoordinator.shared.dismiss(id: previousID)
+    }
+
+    func dismissToast(id: UUID) {
+        guard activeToast?.id == id else { return }
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        activeToast = nil
+        ToastOverlayCoordinator.shared.dismiss(id: id)
     }
 
     func showToast(_ message: String, revealFileURL: URL? = nil) {
-        toastClearTask?.cancel()
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+
         let newToast = WorkspaceToast(message: message, revealFileURL: revealFileURL)
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-            activeToast = newToast
+        activeToast = newToast
+        ToastOverlayCoordinator.shared.present(newToast)
+
+        let durationSeconds: TimeInterval = revealFileURL != nil ? 7.5 : 2.8
+        let toastID = newToast.id
+        let work = DispatchWorkItem { [weak self] in
+            self?.dismissToast(id: toastID)
         }
-        let durationNs: UInt64 = revealFileURL != nil ? 7_500_000_000 : 2_800_000_000
-        toastClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: durationNs)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                if self.activeToast?.id == newToast.id {
-                    self.activeToast = nil
-                }
-            }
-        }
+        toastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + durationSeconds, execute: work)
     }
 }

@@ -493,10 +493,16 @@ enum SidebarDisplayMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct WorkspaceToast: Equatable {
-    let id = UUID()
+struct WorkspaceToast: Identifiable, Equatable {
+    let id: UUID
     let message: String
     let revealFileURL: URL?
+
+    init(id: UUID = UUID(), message: String, revealFileURL: URL? = nil) {
+        self.id = id
+        self.message = message
+        self.revealFileURL = revealFileURL
+    }
 }
 
 // MARK: - Global Preferences
