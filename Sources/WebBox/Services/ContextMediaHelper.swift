@@ -1004,9 +1004,13 @@ enum ContextMediaExtractor {
         if let referer = webView.url?.absoluteString, !referer.isEmpty {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
+        let effectiveUA: String
         if let ua = webView.customUserAgent, !ua.isEmpty {
-            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            effectiveUA = ua
+        } else {
+            effectiveUA = UserAgentPreset.safariMac.resolvedUserAgent(customValue: "")
         }
+        req.setValue(effectiveUA, forHTTPHeaderField: "User-Agent")
         req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
 
         let session = URLSession(configuration: config)

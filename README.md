@@ -59,5 +59,8 @@ chmod +x build_webbox.sh
 
 Sau khi chạy xong:
 - Ứng dụng hoàn chỉnh: `WebBox.app`
-- Bộ cài đặt DMG: `dist/WebBox-Installer-v1.0.8.dmg`
-- Bản nén ZIP: `dist/WebBox-v1.0.8-macOS.zip`
+- Bộ cài đặt DMG: `dist/WebBox-Installer-v1.0.12.dmg`
+- Bản nén ZIP: `dist/WebBox-v1.0.12-macOS.zip`
+
+### Checklist trước khi phát hành (Release Checklist)
+- Run `--print-user-agents` before tagging (`./WebBox.app/Contents/MacOS/WebBox --print-user-agents`) để xác nhận User-Agent Safari/Chrome/iOS khớp phiên bản trình duyệt hiện tại và trả về `PASS`.

@@ -1,14 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 
+# Release checklist:
+#   1. Run `WebBox.app/Contents/MacOS/WebBox --print-user-agents` before tagging to verify Safari/Chrome/iOS UAs are current.
+#   2. Refresh `SystemUserAgentResolver.fallbackChromeMajorVersion` if Google Chrome major version has advanced.
+
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_WORKSPACE_DIR="$(cd "$PROJECT_DIR/.." && pwd)"
 cd "$PROJECT_DIR"
 
 APP_NAME="WebBox"
 BUNDLE_ID="com.hunglx.WebBox"
-VERSION="${WEBBOX_VERSION:-1.0.11}"
-BUILD_NUMBER="${WEBBOX_BUILD_NUMBER:-12}"
+VERSION="${WEBBOX_VERSION:-1.0.12}"
+BUILD_NUMBER="${WEBBOX_BUILD_NUMBER:-13}"
 APP_BUNDLE="$PROJECT_DIR/$APP_NAME.app"
 ROOT_APP_BUNDLE="$ROOT_WORKSPACE_DIR/$APP_NAME.app"
 DIST_DIR="$PROJECT_DIR/dist"
@@ -20,6 +24,9 @@ else
     swift build -c release --product "$APP_NAME"
     BIN_PATH="$(swift build -c release --product "$APP_NAME" --show-bin-path)/$APP_NAME"
 fi
+
+echo "==> Kiểm tra User-Agent presets (--print-user-agents)..."
+"$BIN_PATH" --print-user-agents
 
 STAGE_ROOT="$(mktemp -d /tmp/WebBoxBuildStage.XXXXXX)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
@@ -285,3 +292,4 @@ echo "==> Hoàn tất!"
 echo "    - Ứng dụng: $APP_BUNDLE"
 echo "    - Bộ cài DMG: $DMG_PATH"
 echo "    - Bản nén ZIP: $ZIP_PATH"
+echo "    - Release checklist: run --print-user-agents before tagging"

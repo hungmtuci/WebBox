@@ -1488,6 +1488,7 @@ private final class InstanceWebController: NSObject, WKNavigationDelegate, WKUID
         config.websiteDataStore = WKWebsiteDataStore(forIdentifier: instance.profileID)
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.applicationNameForUserAgent = UserAgentPreset.safariApplicationNameForUserAgent
         if WorkspaceStore.shared.preferences.enableDeveloperExtras {
             config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         }
@@ -1497,7 +1498,7 @@ private final class InstanceWebController: NSObject, WKNavigationDelegate, WKUID
 
         let wv = WebBoxWKWebView(frame: .zero, configuration: config)
         wv.ownerInstanceID = instance.id
-        wv.customUserAgent = instance.resolvedUserAgent
+        wv.customUserAgent = instance.effectiveCustomUserAgent
         wv.allowsBackForwardNavigationGestures = true
         wv.allowsMagnification = true
         wv.pageZoom = instance.pageZoom
@@ -1927,6 +1928,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         }
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.applicationNameForUserAgent = UserAgentPreset.safariApplicationNameForUserAgent
         if WorkspaceStore.shared.preferences.enableDeveloperExtras {
             config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         }
@@ -1937,7 +1939,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         let wv = WebBoxWKWebView(frame: .zero, configuration: config)
         wv.ownerInstanceID = tab.ownerInstanceID
         wv.sourceTitleOverride = "Trình duyệt WebBox"
-        wv.customUserAgent = UserAgentPreset.safariMac.resolvedUserAgent(customValue: "")
+        wv.customUserAgent = nil
         wv.allowsBackForwardNavigationGestures = true
         wv.allowsMagnification = true
         if #available(macOS 13.3, *) {

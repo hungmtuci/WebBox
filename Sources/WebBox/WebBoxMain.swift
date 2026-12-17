@@ -5,6 +5,10 @@ import UserNotifications
 @main
 enum WebBoxMain {
     static func main() {
+        if CommandLine.arguments.contains("--print-user-agents") {
+            let code = runPrintUserAgentsCheck()
+            Foundation.exit(code)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let delegate = WebBoxAppDelegate.shared
@@ -13,6 +17,74 @@ enum WebBoxMain {
             delegate.installMainMenu()
         }
         app.run()
+    }
+
+    private static func runPrintUserAgentsCheck() -> Int32 {
+        let env = SystemUserAgentResolver.current
+        let installedSafari = SystemUserAgentResolver.detectInstalledSafariVersion()
+        let installedChrome = SystemUserAgentResolver.detectInstalledChromeVersion()
+
+        let safariUA = UserAgentPreset.safariMac.resolvedUserAgent(customValue: "")
+        let chromeUA = UserAgentPreset.chromeMac.resolvedUserAgent(customValue: "")
+        let mobileUA = UserAgentPreset.mobileIOS.resolvedUserAgent(customValue: "")
+        let customSample = "CustomAgent/1.0"
+        let customUA = UserAgentPreset.custom.resolvedUserAgent(customValue: customSample)
+        let customFallbackUA = UserAgentPreset.custom.resolvedUserAgent(customValue: "   ")
+
+        print("=== WebBox User-Agent Presets (--print-user-agents) ===")
+        print("Installed Safari            : \(installedSafari.rawVersion) (major=\(installedSafari.major), minor=\(installedSafari.minor), source=\(installedSafari.source))")
+        print("Installed Chrome            : \(installedChrome.rawVersion) (major=\(installedChrome.major), source=\(installedChrome.source))")
+        print("applicationNameForUserAgent : \(env.safariApplicationName)")
+        print("safariMac                   : \(safariUA)")
+        print("chromeMac                   : \(chromeUA)")
+        print("mobileIOS                   : \(mobileUA)")
+        print("custom                      : \(customUA)")
+        print("custom(\"\")                  : \(customFallbackUA)")
+
+        var failures: [String] = []
+        if let uaSafariMajor = SystemUserAgentResolver.extractSafariMajorVersion(from: safariUA) {
+            if uaSafariMajor < installedSafari.major {
+                failures.append("safariMac UA major (\(uaSafariMajor)) is lower than installed Safari major (\(installedSafari.major))")
+            }
+        } else {
+            failures.append("Could not parse Version/<major> from safariMac User-Agent")
+        }
+
+        let expectedAppSuffix = "Version/\(installedSafari.majorMinorString) Safari/605.1.15"
+        if !env.safariApplicationName.contains(expectedAppSuffix) {
+            failures.append("applicationNameForUserAgent (\(env.safariApplicationName)) does not contain \(expectedAppSuffix)")
+        }
+        if UserAgentPreset.safariMac.effectiveCustomUserAgent(customValue: "") != nil {
+            failures.append("safariMac should leave customUserAgent nil so WKWebView uses applicationNameForUserAgent")
+        }
+        if !mobileUA.contains("iPhone OS \(installedSafari.underscoreMajorMinorString)")
+            || !mobileUA.contains("Version/\(installedSafari.majorMinorString)") {
+            failures.append("mobileIOS UA does not match detected Safari version \(installedSafari.majorMinorString)")
+        }
+        if let uaChromeMajor = SystemUserAgentResolver.extractChromeMajorVersion(from: chromeUA) {
+            if uaChromeMajor < installedChrome.major {
+                failures.append("chromeMac UA major (\(uaChromeMajor)) is lower than installed Chrome major (\(installedChrome.major))")
+            }
+        } else {
+            failures.append("Could not parse Chrome/<major> from chromeMac User-Agent")
+        }
+        if customUA != customSample {
+            failures.append("custom preset modified custom User-Agent")
+        }
+        if customFallbackUA != safariUA {
+            failures.append("empty custom preset did not fall back to safariMac User-Agent")
+        }
+
+        if failures.isEmpty {
+            let uaMajor = SystemUserAgentResolver.extractSafariMajorVersion(from: safariUA) ?? 0
+            print("Result                      : PASS (safariMac major \(uaMajor) >= installed Safari major \(installedSafari.major))")
+            return 0
+        } else {
+            for failure in failures {
+                fputs("FAIL: \(failure)\n", stderr)
+            }
+            return 1
+        }
     }
 }
 

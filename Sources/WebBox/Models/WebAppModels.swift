@@ -86,6 +86,149 @@ enum InAppBrowserLayoutMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+struct BrowserVersionInfo: Equatable, Sendable {
+    let major: Int
+    let minor: Int
+    let rawVersion: String
+    let source: String
+
+    var majorMinorString: String {
+        "\(major).\(minor)"
+    }
+
+    var underscoreMajorMinorString: String {
+        "\(major)_\(minor)"
+    }
+}
+
+enum SystemUserAgentResolver {
+    static let safariBundlePlistPaths: [String] = [
+        "/Applications/Safari.app/Contents/Info.plist",
+        "/System/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"
+    ]
+
+    static let chromeBundlePlistPaths: [String] = [
+        "/Applications/Google Chrome.app/Contents/Info.plist"
+    ]
+
+    /// Fallback Chrome major version used only if Google Chrome.app is not installed (refresh each release).
+    static let fallbackChromeMajorVersion: Int = 159
+
+    struct CachedEnvironment: Sendable {
+        let safariVersion: BrowserVersionInfo
+        let chromeVersion: BrowserVersionInfo
+        let safariApplicationName: String
+        let safariMacUserAgent: String
+        let chromeMacUserAgent: String
+        let mobileIOSUserAgent: String
+    }
+
+    /// Computed once per launch and cached in memory (zero file I/O per WebView).
+    static let current: CachedEnvironment = buildEnvironment()
+
+    static func buildEnvironment() -> CachedEnvironment {
+        let safariVer = detectInstalledSafariVersion()
+        let chromeVer = detectInstalledChromeVersion()
+
+        let safariAppName = "Version/\(safariVer.majorMinorString) Safari/605.1.15"
+        let safariMacUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) \(safariAppName)"
+        let chromeMacUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\(chromeVer.major).0.0.0 Safari/537.36"
+        let mobileIOSUA = "Mozilla/5.0 (iPhone; CPU iPhone OS \(safariVer.underscoreMajorMinorString) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(safariVer.majorMinorString) Mobile/15E148 Safari/604.1"
+
+        return CachedEnvironment(
+            safariVersion: safariVer,
+            chromeVersion: chromeVer,
+            safariApplicationName: safariAppName,
+            safariMacUserAgent: safariMacUA,
+            chromeMacUserAgent: chromeMacUA,
+            mobileIOSUserAgent: mobileIOSUA
+        )
+    }
+
+    static func detectInstalledSafariVersion() -> BrowserVersionInfo {
+        for path in safariBundlePlistPaths {
+            if let versionString = readBundleShortVersion(atPlistPath: path),
+               let parsed = parseMajorMinor(from: versionString) {
+                return BrowserVersionInfo(
+                    major: parsed.major,
+                    minor: parsed.minor,
+                    rawVersion: versionString,
+                    source: path
+                )
+            }
+        }
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let major = max(18, osVer.majorVersion)
+        let minor = max(0, osVer.minorVersion)
+        return BrowserVersionInfo(
+            major: major,
+            minor: minor,
+            rawVersion: "\(osVer.majorVersion).\(osVer.minorVersion)",
+            source: "ProcessInfo.operatingSystemVersion"
+        )
+    }
+
+    static func detectInstalledChromeVersion() -> BrowserVersionInfo {
+        for path in chromeBundlePlistPaths {
+            if let versionString = readBundleShortVersion(atPlistPath: path),
+               let parsed = parseMajorMinor(from: versionString) {
+                return BrowserVersionInfo(
+                    major: parsed.major,
+                    minor: parsed.minor,
+                    rawVersion: versionString,
+                    source: path
+                )
+            }
+        }
+        return BrowserVersionInfo(
+            major: fallbackChromeMajorVersion,
+            minor: 0,
+            rawVersion: "\(fallbackChromeMajorVersion).0.0.0",
+            source: "release-fallback"
+        )
+    }
+
+    static func readBundleShortVersion(atPlistPath path: String) -> String? {
+        guard let dict = NSDictionary(contentsOfFile: path),
+              let raw = dict["CFBundleShortVersionString"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func parseMajorMinor(from versionString: String) -> (major: Int, minor: Int)? {
+        let parts = versionString.split(separator: ".", omittingEmptySubsequences: true)
+        guard let majorStr = parts.first, let major = Int(majorStr), major > 0 else {
+            return nil
+        }
+        let minor: Int
+        if parts.count >= 2, let parsedMinor = Int(parts[1]), parsedMinor >= 0 {
+            minor = parsedMinor
+        } else {
+            minor = 0
+        }
+        return (major, minor)
+    }
+
+    static func extractSafariMajorVersion(from userAgent: String) -> Int? {
+        guard let range = userAgent.range(of: #"Version/(\d+)(?:\.(\d+))?"#, options: .regularExpression) else {
+            return nil
+        }
+        let token = userAgent[range].dropFirst("Version/".count)
+        let firstPart = token.split(separator: ".").first ?? ""
+        return Int(firstPart)
+    }
+
+    static func extractChromeMajorVersion(from userAgent: String) -> Int? {
+        guard let range = userAgent.range(of: #"Chrome/(\d+)"#, options: .regularExpression) else {
+            return nil
+        }
+        let token = userAgent[range].dropFirst("Chrome/".count)
+        return Int(token)
+    }
+}
+
 enum UserAgentPreset: String, Codable, CaseIterable, Identifiable {
     case safariMac = "safariMac"
     case chromeMac = "chromeMac"
@@ -108,19 +251,41 @@ enum UserAgentPreset: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    /// Suffix for `WKWebViewConfiguration.applicationNameForUserAgent` so WebKit emits the
+    /// native platform prefix followed by the installed Safari version.
+    static var safariApplicationNameForUserAgent: String {
+        SystemUserAgentResolver.current.safariApplicationName
+    }
+
     func resolvedUserAgent(customValue: String) -> String {
+        let env = SystemUserAgentResolver.current
         switch self {
         case .safariMac:
-            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
+            return env.safariMacUserAgent
         case .chromeMac:
-            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            return env.chromeMacUserAgent
         case .mobileIOS:
-            return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+            return env.mobileIOSUserAgent
         case .custom:
             let trimmed = customValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty
-                ? UserAgentPreset.safariMac.resolvedUserAgent(customValue: "")
-                : trimmed
+            return trimmed.isEmpty ? env.safariMacUserAgent : trimmed
+        }
+    }
+
+    /// Returns `nil` when WebKit should construct the native macOS Safari User-Agent via
+    /// `WKWebViewConfiguration.applicationNameForUserAgent` instead of overriding `customUserAgent`.
+    func effectiveCustomUserAgent(customValue: String) -> String? {
+        let env = SystemUserAgentResolver.current
+        switch self {
+        case .safariMac:
+            return nil
+        case .chromeMac:
+            return env.chromeMacUserAgent
+        case .mobileIOS:
+            return env.mobileIOSUserAgent
+        case .custom:
+            let trimmed = customValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
     }
 }
@@ -458,6 +623,10 @@ struct WebAppInstance: Codable, Identifiable, Hashable {
 
     var resolvedUserAgent: String {
         userAgentPreset.resolvedUserAgent(customValue: customUserAgent)
+    }
+
+    var effectiveCustomUserAgent: String? {
+        userAgentPreset.effectiveCustomUserAgent(customValue: customUserAgent)
     }
 }
 
