@@ -275,6 +275,7 @@ private final class InAppTabPillNSView: NSView {
         layer?.borderWidth = 1
 
         iconView.imageScaling = .scaleProportionallyDown
+        iconView.unregisterDraggedTypes()
         addSubview(iconView)
 
         titleField.lineBreakMode = .byTruncatingTail

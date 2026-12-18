@@ -25,6 +25,7 @@ final class WebHostWrapperNSView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        clipsToBounds = true
     }
 
     required init?(coder: NSCoder) {
@@ -38,41 +39,117 @@ final class WebHostWrapperNSView: NSView {
         return active.hitTest(local)
     }
 
-    func attach(webView: WebBoxWKWebView?) {
-        guard let webView else {
-            if currentWebView != nil {
-                for sub in subviews where !sub.isHidden {
+    private func parkOffscreen(_ view: NSView, fallbackSize: NSSize) {
+        let keptW = max(400, view.frame.width >= 1 ? view.frame.width : fallbackSize.width)
+        let keptH = max(400, view.frame.height >= 1 ? view.frame.height : fallbackSize.height)
+        let offX = -max(10_000, keptW + 2_000)
+        let offY = -max(10_000, keptH + 2_000)
+        let offscreen = NSRect(x: offX, y: offY, width: keptW, height: keptH)
+        if view.frame != offscreen {
+            view.frame = offscreen
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        guard b.width >= 1 && b.height >= 1 else { return }
+        for sub in subviews {
+            if sub === currentWebView && !sub.isHidden {
+                if sub.frame != b {
+                    sub.frame = b
+                }
+            } else {
+                if !sub.isHidden {
                     sub.isHidden = true
                 }
+                parkOffscreen(sub, fallbackSize: b.size)
+            }
+        }
+    }
+
+    func attach(webView: WebBoxWKWebView?) {
+        let b = bounds
+        let hasValidBounds = (b.width >= 1 && b.height >= 1)
+
+        guard let webView else {
+            var didChange = (currentWebView != nil)
+            for sub in subviews {
+                if !sub.isHidden {
+                    sub.isHidden = true
+                    didChange = true
+                }
+                parkOffscreen(sub, fallbackSize: hasValidBounds ? b.size : NSSize(width: 800, height: 600))
+            }
+            if didChange {
                 currentWebView = nil
+                #if DEBUG
+                DragDiagnostics.logAttach(host: self, webView: nil, reason: "clear")
+                DragDiagnostics.dumpRegisteredDragViews(in: window, tag: "attach_clear")
+                #endif
             }
             return
         }
 
         if currentWebView === webView && webView.superview === self && !webView.isHidden {
+            if hasValidBounds && webView.frame != b {
+                webView.frame = b
+            }
+            for sub in subviews where sub !== webView {
+                if !sub.isHidden { sub.isHidden = true }
+                parkOffscreen(sub, fallbackSize: hasValidBounds ? b.size : NSSize(width: 800, height: 600))
+            }
+            webView.ensureDragRegistrationIfNeeded()
             return
         }
 
-        for sub in subviews where sub !== webView && !sub.isHidden {
-            sub.isHidden = true
+        // Hide and park all inactive sibling web views off-screen so AppKit CoreDrag never
+        // routes file drops to a hidden higher-z-order WKWebView, while avoiding addSubview/
+        // removeFromSuperview churn that causes NSKeyValueDependency KVO growth.
+        for sub in subviews where sub !== webView {
+            if !sub.isHidden {
+                sub.isHidden = true
+            }
+            parkOffscreen(sub, fallbackSize: hasValidBounds ? b.size : NSSize(width: 800, height: 600))
         }
 
-        if webView.superview !== self {
+        let didReparent = (webView.superview !== self)
+        if didReparent {
             webView.removeFromSuperview()
-            webView.translatesAutoresizingMaskIntoConstraints = false
+            webView.translatesAutoresizingMaskIntoConstraints = true
+            webView.autoresizingMask = []
+            if hasValidBounds {
+                webView.frame = b
+            } else {
+                let w = webView.frame.width >= 1 ? webView.frame.width : 0
+                let h = webView.frame.height >= 1 ? webView.frame.height : 0
+                webView.frame = NSRect(x: 0, y: 0, width: w, height: h)
+            }
             addSubview(webView)
-            NSLayoutConstraint.activate([
-                webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-                webView.topAnchor.constraint(equalTo: topAnchor),
-                webView.bottomAnchor.constraint(equalTo: bottomAnchor)
-            ])
+        } else {
+            if !webView.translatesAutoresizingMaskIntoConstraints {
+                webView.translatesAutoresizingMaskIntoConstraints = true
+            }
+            webView.autoresizingMask = []
+            if hasValidBounds && webView.frame != b {
+                webView.frame = b
+            }
+        }
+
+        if !hasValidBounds {
+            needsLayout = true
         }
 
         if webView.isHidden {
             webView.isHidden = false
         }
         currentWebView = webView
+        webView.ensureDragRegistrationIfNeeded()
+
+        #if DEBUG
+        DragDiagnostics.logAttach(host: self, webView: webView, reason: didReparent ? "addSubview" : "unhide")
+        DragDiagnostics.dumpRegisteredDragViews(in: window, tag: didReparent ? "attach_add" : "attach_unhide")
+        #endif
     }
 }
 
@@ -115,6 +192,14 @@ final class HideableHostingView<Content: View>: NSHostingView<Content> {
         guard !isHidden else { return nil }
         return super.hitTest(point)
     }
+
+    #if DEBUG
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingEntered(sender)
+        DragDiagnostics.mirrorStderr("HOSTING_DRAG_ENTERED cls=\(type(of: self)) isHidden=\(isHidden) hiddenAnc=\(isHiddenOrHasHiddenAncestor) regTypes=\(registeredDraggedTypes.count) op=\(op.rawValue) frame=\(NSStringFromRect(frame))")
+        return op
+    }
+    #endif
 }
 
 final class PersistentHostNSView<Content: View>: NSView {

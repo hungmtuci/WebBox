@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>DROP_READY count=0</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    background: #f5f7fb;
+    color: #111827;
+  }
+  #wrap {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding: 20px;
+    gap: 14px;
+  }
+  #dropzone {
+    flex: 1;
+    min-height: 280px;
+    border: 3px dashed #3b82f6;
+    border-radius: 16px;
+    background: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  #dropzone.active {
+    background: #dbeafe;
+    border-color: #1d4ed8;
+  }
+  #status {
+    font-size: 18px;
+    font-weight: 600;
+  }
+  #events {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: #374151;
+    max-height: 140px;
+    overflow: auto;
+    width: 90%;
+    background: #f9fafb;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  #dragOutRow {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+  }
+  #dragOutImg {
+    width: 64px;
+    height: 48px;
+    border-radius: 6px;
+    border: 1px solid #93c5fd;
+    cursor: grab;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="dropzone">
+    <div id="status">DROP_COUNT=0 | LAST=none</div>
+    <div id="hint">Drop any file from Finder anywhere in this box</div>
+    <pre id="events"></pre>
+  </div>
+  <div id="dragOutRow">
+    <img id="dragOutImg" draggable="true" alt="Drag-out test image"
+         src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAW0lEQVR4nO3PQQ0AIAwAsK3/n6yA+EIQm5l0d9rZAQQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECDwN4EDG/4AAY4vH60AAAAASUVORK5CYII=" />
+    <span style="font-size:13px;color:#4b5563">Draggable image for drag-out &amp; cancel test</span>
+    <span id="dragCounter" style="margin-left:auto;font-family:monospace;font-size:12px">dragenter=0 dragover=0 drop=0</span>
+  </div>
+</div>
+<script>
+(function () {
+  let dropCount = 0;
+  let enterCount = 0;
+  let overCount = 0;
+  const dz = document.getElementById('dropzone');
+  const statusEl = document.getElementById('status');
+  const eventsEl = document.getElementById('events');
+  const counterEl = document.getElementById('dragCounter');
+
+  function updateCounters(lastNames) {
+    counterEl.textContent = `dragenter=${enterCount} dragover=${overCount} drop=${dropCount}`;
+    if (lastNames !== undefined) {
+      const text = `DROP_COUNT=${dropCount} | LAST=${lastNames}`;
+      statusEl.textContent = text;
+      document.title = `DROP_COUNT=${dropCount} LAST=${lastNames}`;
+    }
+  }
+
+  function appendLog(line) {
+    const ts = new Date().toISOString().slice(11, 23);
+    eventsEl.textContent = `[${ts}] ${line}\n` + eventsEl.textContent;
+  }
+
+  // Listen at document level as well as dropzone so drops anywhere on the page behave like chat apps (Zalo/Gmail)
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    enterCount += 1;
+    dz.classList.add('active');
+    updateCounters();
+    appendLog(`dragenter types=[${Array.from(e.dataTransfer?.types || []).join(',')}]`);
+  });
+
+  window.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    overCount += 1;
+    if (overCount % 10 === 1) updateCounters();
+  });
+
+  window.addEventListener('dragleave', (e) => {
+    if (e.relatedTarget === null) {
+      dz.classList.remove('active');
+    }
+  });
+
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('active');
+    const files = Array.from(e.dataTransfer?.files || []);
+    const names = files.length > 0
+      ? files.map(f => `${f.name}(${f.size}B)`).join(', ')
+      : `text:${(e.dataTransfer?.getData('text/plain') || 'empty').slice(0, 40)}`;
+    dropCount += 1;
+    updateCounters(names);
+    appendLog(`DROP #${dropCount}: ${names}`);
+  });
+
+  window.__webboxDropStats = () => ({
+    dropCount,
+    enterCount,
+    overCount,
+    status: statusEl.textContent
+  });
+})();
+</script>
+</body>
+</html>

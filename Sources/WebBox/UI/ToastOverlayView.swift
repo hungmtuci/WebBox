@@ -139,6 +139,7 @@ final class ToastOverlayNSView: NSView {
         iconView.image = checkImg
         iconView.contentTintColor = .systemGreen
         iconView.imageScaling = .scaleProportionallyDown
+        iconView.unregisterDraggedTypes()
         iconView.setAccessibilityElement(false)
         materialView.addSubview(iconView)
 
@@ -175,6 +176,7 @@ final class ToastOverlayNSView: NSView {
         revealBadgeIcon.image = folderImg
         revealBadgeIcon.contentTintColor = .controlAccentColor
         revealBadgeIcon.imageScaling = .scaleProportionallyDown
+        revealBadgeIcon.unregisterDraggedTypes()
         revealBadgeIcon.setAccessibilityElement(false)
         revealBadgeView.addSubview(revealBadgeIcon)
 

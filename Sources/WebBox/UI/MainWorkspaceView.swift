@@ -1771,6 +1771,15 @@ private final class WorkspaceSplitContentNSView: NSView {
         self.splitWidth = inAppSplitWidth
         needsLayout = true
         layoutSubtreeIfNeeded()
+        #if DEBUG
+        DragDiagnostics.logInAppVisibility(
+            isVisible: isInAppVisible,
+            layoutMode: layoutMode.rawValue,
+            accountsHost: accountsHost,
+            inAppHost: inAppHost
+        )
+        DragDiagnostics.dumpRegisteredDragViews(in: window, tag: "inApp_\(isInAppVisible ? "show" : "hide")_\(layoutMode.rawValue)")
+        #endif
     }
 
     private func clampedSplitWidth(for totalWidth: CGFloat) -> CGFloat {

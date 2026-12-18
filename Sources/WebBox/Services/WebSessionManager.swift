@@ -23,6 +23,76 @@ final class WebBoxWKWebView: WKWebView {
     var sourceTitleOverride: String?
     var lastContextHit: ContextMenuHitSnapshot?
     private var activeSharingPicker: NSSharingServicePicker?
+    private var cachedRegisteredDraggedTypes: [NSPasteboard.PasteboardType] = []
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        ensureDragRegistrationIfNeeded()
+    }
+
+    func ensureDragRegistrationIfNeeded() {
+        let current = registeredDraggedTypes
+        if !current.isEmpty {
+            if cachedRegisteredDraggedTypes.isEmpty {
+                cachedRegisteredDraggedTypes = current
+            }
+        } else if !cachedRegisteredDraggedTypes.isEmpty {
+            registerForDraggedTypes(cachedRegisteredDraggedTypes)
+        }
+    }
+
+    #if DEBUG
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingEntered(sender)
+        DragDiagnostics.logDragEvent(
+            phase: "draggingEntered",
+            webView: self,
+            operation: op,
+            location: sender.draggingLocation
+        )
+        return op
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingUpdated(sender)
+        DragDiagnostics.logDragEvent(
+            phase: "draggingUpdated",
+            webView: self,
+            operation: op,
+            location: sender.draggingLocation
+        )
+        return op
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        DragDiagnostics.logDragEvent(
+            phase: "draggingExited",
+            webView: self,
+            location: sender?.draggingLocation
+        )
+        super.draggingExited(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let ok = super.performDragOperation(sender)
+        DragDiagnostics.logDragEvent(
+            phase: "performDragOperation",
+            webView: self,
+            performed: ok,
+            location: sender.draggingLocation
+        )
+        return ok
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        DragDiagnostics.logDragEvent(
+            phase: "concludeDragOperation",
+            webView: self,
+            location: sender?.draggingLocation
+        )
+        super.concludeDragOperation(sender)
+    }
+    #endif
 
     private var resolvedSourceTitle: String {
         if let sourceTitleOverride, !sourceTitleOverride.isEmpty {
@@ -1473,6 +1543,7 @@ private final class InstanceWebController: NSObject, WKNavigationDelegate, WKUID
     let webView: WebBoxWKWebView
     private var observations: [NSKeyValueObservation] = []
     private var lastReportedProgress: Double = -1
+    private var webContentCrashTimestamps: [CFAbsoluteTime] = []
     private var faviconFallbackAttempts: Int = 0
     private var isFaviconExtractionInFlight: Bool = false
 
@@ -1752,6 +1823,24 @@ private final class InstanceWebController: NSObject, WKNavigationDelegate, WKUID
         }
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let urlStr = webView.url?.absoluteString ?? instance.baseURLString
+        DragDiagnostics.logWebContentTerminated(
+            ownerLabel: instance.displayTitle,
+            url: urlStr,
+            isInAppTab: false
+        )
+        let now = CFAbsoluteTimeGetCurrent()
+        webContentCrashTimestamps.removeAll { (now - $0) > 30.0 }
+        guard webContentCrashTimestamps.count < 3 else { return }
+        webContentCrashTimestamps.append(now)
+        if webView.url != nil {
+            webView.reload()
+        } else {
+            webView.load(URLRequest(url: instance.baseURL))
+        }
+    }
+
     // MARK: - WKUIDelegate (target="_blank", window.open, File Upload, Media, Dialogs)
 
     func webView(
@@ -1911,6 +2000,7 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
     let webView: WebBoxWKWebView
     private var observations: [NSKeyValueObservation] = []
     private var lastReportedProgress: Double = -1
+    private var webContentCrashTimestamps: [CFAbsoluteTime] = []
     private var isTornDown: Bool = false
     private var isPooled: Bool = false
 
@@ -2130,6 +2220,25 @@ private final class InAppTabWebController: NSObject, WKNavigationDelegate, WKUID
         manager?.attachDownload(download, sourceTitle: "Trình duyệt WebBox")
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let urlStr = webView.url?.absoluteString ?? tab.initialURL.absoluteString
+        DragDiagnostics.logWebContentTerminated(
+            ownerLabel: "inAppTab-\(tab.id.uuidString.prefix(8))",
+            url: urlStr,
+            isInAppTab: true
+        )
+        guard !isTornDown, !isPooled else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        webContentCrashTimestamps.removeAll { (now - $0) > 30.0 }
+        guard webContentCrashTimestamps.count < 3 else { return }
+        webContentCrashTimestamps.append(now)
+        if webView.url != nil {
+            webView.reload()
+        } else {
+            webView.load(URLRequest(url: tab.initialURL))
+        }
+    }
+
     func webView(
         _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
@@ -2230,9 +2339,12 @@ private final class DetachedInstanceWindow: NSObject, NSWindowDelegate {
 
         let container = NSView(frame: win.contentView?.bounds ?? .zero)
         container.autoresizingMask = [.width, .height]
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.isHidden = false
         webView.frame = container.bounds
         webView.autoresizingMask = [.width, .height]
         container.addSubview(webView)
+        webView.ensureDragRegistrationIfNeeded()
         win.contentView = container
         win.delegate = self
         win.makeKeyAndOrderFront(nil)
